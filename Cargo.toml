@@ -1,0 +1,22 @@
+[package]
+name = "smax"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "SmaX"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+resvg = "0.45"
+png = "0.17"
+tiff = "0.9"
+rfd = "0.15"
+notify = "8.0"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+nalgebra = "0.34"
+meval = "0.2"
+encoding_rs = "0.8"

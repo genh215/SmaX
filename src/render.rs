@@ -1,0 +1,1459 @@
+use std::error::Error;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::Path;
+use std::sync::Arc;
+
+use resvg::tiny_skia::{Color, Pixmap, Transform};
+use resvg::usvg::{fontdb, Options, Tree};
+use tiff::encoder::colortype::RGB8;
+use tiff::encoder::compression::Lzw;
+use tiff::encoder::{Rational, TiffEncoder};
+use tiff::tags::ResolutionUnit;
+
+use crate::analysis::FitResult;
+use crate::model::{
+    ArrowAnnotation, AxisKind, AxisScale, AxisSpec, DataPoint, ErrorDirection, LineConnect,
+    LineStyle, MarkerStyle, PlotKind, ProjectSpec, SeriesSpec, TickDirection, TickLabelFormat,
+    XAxisTarget, YAxisTarget,
+};
+
+/// 英字は Arial、日本語は BIZ UDPGothic に固定したフォントフォールバック列
+const GRAPH_FONT_FAMILY: &str = "Arial, 'BIZ UDPGothic', sans-serif";
+
+pub fn map_axis_norm(val: f64, min: f64, max: f64, scale: AxisScale) -> Option<f64> {
+    match scale {
+        AxisScale::Linear => {
+            let span = max - min;
+            if span.abs() < 1e-15 {
+                return None;
+            }
+            Some((val - min) / span)
+        }
+        AxisScale::Log10 => {
+            if val <= 0.0 {
+                return None;
+            }
+            let lmin = min.max(1e-30).log10();
+            let lmax = max.max(min.max(1e-30) * 1.0001).log10();
+            let span = (lmax - lmin).max(1e-12);
+            Some((val.log10() - lmin) / span)
+        }
+    }
+}
+
+/// リッチテキスト（TeX記号・上付き/下付き・斜体）の描画幅を全角・半角を考慮して mm 単位で推定する
+pub fn estimate_rich_text_width_mm(input: &str, font_size_mm: f64) -> f64 {
+    let mut width = 0.0;
+    for sp in parse_rich_spans(input) {
+        let size = match sp.script {
+            ScriptKind::Normal => font_size_mm,
+            ScriptKind::Super | ScriptKind::Sub => font_size_mm * 0.70,
+        };
+        for ch in sp.text.chars() {
+            let factor = if ch.is_ascii() { 0.60 } else { 1.02 };
+            width += size * factor;
+        }
+    }
+    width.max(font_size_mm * 1.2)
+}
+
+/// 凡例ボックスの (x, y, width, height) をmm単位で返す（描画とドラッグ判定で共用）
+pub fn legend_rect_mm(spec: &ProjectSpec) -> Option<(f64, f64, f64, f64)> {
+    let visible_series: Vec<_> = spec.series.iter().filter(|s| s.visible).collect();
+    if !spec.show_legend || visible_series.is_empty() {
+        return None;
+    }
+    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
+    let fs = spec.legend_font_size_mm;
+    let scale = (fs / 3.2).max(0.4);
+    let (lx, ly) = spec
+        .legend_pos_mm
+        .unwrap_or((spec.margin_left_mm + 3.0 * scale, spec.margin_top_mm + 3.0 * scale));
+    let row_h = 4.8 * scale;
+    let box_h = row_h * visible_series.len() as f64 + 2.4 * scale;
+    let max_label_w = visible_series
+        .iter()
+        .map(|s| estimate_rich_text_width_mm(&s.name, fs))
+        .fold(0.0_f64, f64::max);
+    let box_w = (13.0 * scale + max_label_w).min(plot_w * 0.85);
+    Some((lx, ly, box_w, box_h))
+}
+
+struct TickMark {
+    value: f64,
+    is_major: bool,
+    label: Option<String>,
+}
+
+fn generate_ticks(axis: &AxisSpec) -> Vec<TickMark> {
+    let mut ticks = Vec::new();
+    match axis.scale {
+        AxisScale::Linear => {
+            let span = (axis.max - axis.min).abs();
+            if span < 1e-15 {
+                return ticks;
+            }
+            let major_step = if axis.auto_ticks {
+                let raw = span / 5.0;
+                let mag = 10f64.powf(raw.log10().floor());
+                let norm = raw / mag;
+                if norm < 1.5 { 1.0 * mag }
+                else if norm < 3.5 { 2.0 * mag }
+                else if norm < 7.5 { 5.0 * mag }
+                else { 10.0 * mag }
+            } else {
+                axis.major_step.abs().max(span / 200.0)
+            };
+
+            let div = axis.minor_divisions.clamp(1, 20);
+            let minor_step = major_step / div as f64;
+            let lo = axis.min.min(axis.max);
+            let hi = axis.min.max(axis.max);
+            let start_f = (lo / minor_step).ceil();
+            let end_f = (hi / minor_step).floor();
+            if !start_f.is_finite() || !end_f.is_finite() || (end_f - start_f) > 1000.0 {
+                return ticks;
+            }
+            let start = start_f as i64;
+            let end = end_f as i64;
+
+            for i in start..=end {
+                let v = i as f64 * minor_step;
+                let v_clean = if v.abs() < major_step * 1e-9 { 0.0 } else { v };
+                let is_major = i.rem_euclid(div as i64) == 0;
+                ticks.push(TickMark {
+                    value: v_clean,
+                    is_major,
+                    label: if is_major && axis.show_labels {
+                        Some(format_tick_value(v_clean, major_step, axis))
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+        AxisScale::Log10 => {
+            let smin = axis.min.max(1e-30);
+            let smax = axis.max.max(smin * 1.0001);
+            let k_min = smin.log10().floor() as i32;
+            let k_max = smax.log10().ceil() as i32;
+            for k in k_min..=k_max {
+                let base = 10f64.powi(k);
+                let max_m = if axis.minor_divisions > 0 { 9 } else { 1 };
+                for m in 1..=max_m {
+                    let v = m as f64 * base;
+                    if v < smin * (1.0 - 1e-9) || v > smax * (1.0 + 1e-9) {
+                        continue;
+                    }
+                    let is_major = m == 1;
+                    ticks.push(TickMark {
+                        value: v,
+                        is_major,
+                        label: if is_major && axis.show_labels {
+                            Some(format!("10^{{{k}}}"))
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+    }
+    ticks
+}
+
+fn format_linear_tick(v: f64, step: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let decimals = if step >= 1.0 {
+        0
+    } else {
+        (-step.log10().floor()).clamp(0.0, 6.0) as usize
+    };
+    format!("{v:.decimals$}")
+}
+
+fn format_fixed_with_digits(v: f64, int_digits: usize, dec_digits: usize) -> String {
+    let dec = dec_digits.min(10);
+    let rounded_zero_thresh = 0.5 * 10f64.powi(-(dec as i32));
+    let clean = if v.abs() < rounded_zero_thresh { 0.0 } else { v };
+    let neg = clean.is_sign_negative() && clean != 0.0;
+    let abs_str = format!("{:.dec$}", clean.abs());
+
+    let body = if int_digits > 0 {
+        if let Some((int_part, frac_part)) = abs_str.split_once('.') {
+            if int_part.len() < int_digits {
+                format!("{}{int_part}.{frac_part}", "0".repeat(int_digits - int_part.len()))
+            } else {
+                abs_str
+            }
+        } else if abs_str.len() < int_digits {
+            format!("{}{abs_str}", "0".repeat(int_digits - abs_str.len()))
+        } else {
+            abs_str
+        }
+    } else {
+        abs_str
+    };
+
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn format_tick_value(v: f64, step: f64, axis: &AxisSpec) -> String {
+    match axis.label_format {
+        TickLabelFormat::Auto => format_linear_tick(v, step),
+        TickLabelFormat::Fixed(d) => format_fixed_with_digits(v, axis.label_int_digits, d),
+        TickLabelFormat::Scientific => {
+            if v == 0.0 {
+                "0".to_string()
+            } else {
+                let d = axis.label_sci_decimals.min(6);
+                let mut exp = v.abs().log10().floor() as i32;
+                let mut mant = v / 10f64.powi(exp);
+                // 丸めで仮数が 10.0 以上になった場合は指数を繰り上げる
+                let scale = 10f64.powi(d as i32);
+                if (mant.abs() * scale).round() / scale >= 10.0 {
+                    mant /= 10.0;
+                    exp += 1;
+                }
+                format!("{mant:.d$}\\times 10^{{{exp}}}")
+            }
+        }
+    }
+}
+
+fn tick_endpoints(base: f64, outward_sign: f64, len: f64, dir: TickDirection) -> Option<(f64, f64)> {
+    match dir {
+        TickDirection::Outward => Some((base, base + outward_sign * len)),
+        TickDirection::Inward => Some((base, base - outward_sign * len)),
+        TickDirection::Both => Some((base - outward_sign * len * 0.5, base + outward_sign * len * 0.5)),
+        TickDirection::None => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptKind {
+    Normal,
+    Super,
+    Sub,
+}
+
+struct RichSpan {
+    text: String,
+    script: ScriptKind,
+    italic: bool,
+}
+
+fn replace_greek_command(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "alpha" => Some("α"),
+        "beta" => Some("β"),
+        "gamma" => Some("γ"),
+        "delta" => Some("δ"),
+        "epsilon" => Some("ε"),
+        "zeta" => Some("ζ"),
+        "eta" => Some("η"),
+        "theta" => Some("θ"),
+        "iota" => Some("ι"),
+        "kappa" => Some("κ"),
+        "lambda" => Some("λ"),
+        "mu" => Some("μ"),
+        "nu" => Some("ν"),
+        "xi" => Some("ξ"),
+        "pi" => Some("π"),
+        "rho" => Some("ρ"),
+        "sigma" => Some("σ"),
+        "tau" => Some("τ"),
+        "phi" => Some("φ"),
+        "chi" => Some("χ"),
+        "psi" => Some("ψ"),
+        "omega" => Some("ω"),
+        "Gamma" => Some("Γ"),
+        "Delta" => Some("Δ"),
+        "Theta" => Some("Θ"),
+        "Lambda" => Some("Λ"),
+        "Xi" => Some("Ξ"),
+        "Pi" => Some("Π"),
+        "Sigma" => Some("Σ"),
+        "Phi" => Some("Φ"),
+        "Psi" => Some("Ψ"),
+        "Omega" => Some("Ω"),
+        "cdot" => Some("·"),
+        "times" => Some("×"),
+        "pm" => Some("±"),
+        "deg" => Some("°"),
+        "circ" => Some("°"),
+        "AA" => Some("Å"),
+        "infty" => Some("∞"),
+        "approx" => Some("≈"),
+        "le" => Some("≤"),
+        "ge" => Some("≥"),
+        "neq" => Some("≠"),
+        "nabla" => Some("∇"),
+        "partial" => Some("∂"),
+        "propto" => Some("∝"),
+        "to" => Some("→"),
+        _ => None,
+    }
+}
+
+pub fn expand_commands(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            if end > start {
+                let cmd: String = chars[start..end].iter().collect();
+                if let Some(sym) = replace_greek_command(&cmd) {
+                    out.push_str(sym);
+                    i = end;
+                    if i < chars.len() && chars[i] == ' ' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn parse_rich_spans(input: &str) -> Vec<RichSpan> {
+    let mut spans = Vec::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut buf = String::new();
+
+    let flush_normal = |buf: &mut String, spans: &mut Vec<RichSpan>| {
+        if !buf.is_empty() {
+            spans.push(RichSpan {
+                text: expand_commands(buf),
+                script: ScriptKind::Normal,
+                italic: false,
+            });
+            buf.clear();
+        }
+    };
+
+    while i < chars.len() {
+        if chars[i..].starts_with(&['\\', 'i', 't', '{']) {
+            flush_normal(&mut buf, &mut spans);
+            i += 4;
+            let start = i;
+            while i < chars.len() && chars[i] != '}' {
+                i += 1;
+            }
+            let inner: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == '}' {
+                i += 1;
+            }
+            spans.push(RichSpan {
+                text: expand_commands(&inner),
+                script: ScriptKind::Normal,
+                italic: true,
+            });
+            continue;
+        }
+
+        if chars[i] == '^' || chars[i] == '_' {
+            let kind = if chars[i] == '^' { ScriptKind::Super } else { ScriptKind::Sub };
+            flush_normal(&mut buf, &mut spans);
+            i += 1;
+            if i >= chars.len() {
+                break;
+            }
+            let inner = if chars[i] == '{' {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != '}' {
+                    i += 1;
+                }
+                let s: String = chars[start..i].iter().collect();
+                if i < chars.len() && chars[i] == '}' {
+                    i += 1;
+                }
+                s
+            } else {
+                let s = chars[i].to_string();
+                i += 1;
+                s
+            };
+            spans.push(RichSpan {
+                text: expand_commands(&inner),
+                script: kind,
+                italic: false,
+            });
+            continue;
+        }
+
+        buf.push(chars[i]);
+        i += 1;
+    }
+
+    flush_normal(&mut buf, &mut spans);
+    spans
+}
+
+fn rich_text_to_tspans(input: &str, base_size_mm: f64) -> String {
+    let spans = parse_rich_spans(input);
+    let mut out = String::new();
+    let mut prev_offset_mm = 0.0f64;
+
+    for sp in spans {
+        let (target_offset, size_mm) = match sp.script {
+            ScriptKind::Normal => (0.0, base_size_mm),
+            ScriptKind::Super => (-0.36 * base_size_mm, 0.70 * base_size_mm),
+            ScriptKind::Sub => (0.22 * base_size_mm, 0.70 * base_size_mm),
+        };
+        let dy = target_offset - prev_offset_mm;
+        prev_offset_mm = target_offset;
+
+        out.push_str("<tspan");
+        if dy.abs() > 1e-4 {
+            write!(out, r#" dy="{dy:.3}""#).unwrap();
+        }
+        write!(out, r#" font-size="{size_mm:.3}""#).unwrap();
+        if sp.italic {
+            out.push_str(r#" font-style="italic""#);
+        }
+        write!(out, ">{}</tspan>", escape_xml(&sp.text)).unwrap();
+    }
+    out
+}
+
+pub fn effective_u_axis(spec: &ProjectSpec) -> AxisSpec {
+    if spec.sync_u_with_x {
+        let mut u = spec.x_axis.clone();
+        u.visible = spec.u_axis.visible;
+        u.show_labels = false;
+        u.title.clear();
+        u
+    } else {
+        spec.u_axis.clone()
+    }
+}
+
+pub fn effective_r_axis(spec: &ProjectSpec) -> AxisSpec {
+    if spec.sync_r_with_y {
+        let mut r = spec.y_axis.clone();
+        r.visible = spec.r_axis.visible;
+        r.show_labels = false;
+        r.title.clear();
+        r
+    } else {
+        spec.r_axis.clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderOptions {
+    pub hide_legend: bool,
+    pub hide_text: Option<usize>,
+    pub hide_arrow: Option<usize>,
+    pub hide_axis_title: Option<AxisKind>,
+}
+
+pub fn render_svg(
+    spec: &ProjectSpec,
+    series_data: &[Vec<DataPoint>],
+    fit_results: &[Option<FitResult>],
+) -> String {
+    render_svg_with_options(spec, series_data, fit_results, RenderOptions::default())
+}
+
+pub fn render_svg_with_options(
+    spec: &ProjectSpec,
+    series_data: &[Vec<DataPoint>],
+    fit_results: &[Option<FitResult>],
+    opts: RenderOptions,
+) -> String {
+    let plot_x = spec.margin_left_mm;
+    let plot_y = spec.margin_top_mm;
+    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
+    let plot_h = (spec.height_mm - spec.margin_top_mm - spec.margin_bottom_mm).max(1.0);
+
+    let eff_u = effective_u_axis(spec);
+    let eff_r = effective_r_axis(spec);
+
+    let to_mm_for = |x: f64, y: f64, xt: XAxisTarget, yt: YAxisTarget| -> Option<(f64, f64)> {
+        let ax = match xt {
+            XAxisTarget::BottomX => &spec.x_axis,
+            XAxisTarget::TopU => &eff_u,
+        };
+        let ay = match yt {
+            YAxisTarget::LeftY => &spec.y_axis,
+            YAxisTarget::RightR => &eff_r,
+        };
+        let nx = map_axis_norm(x, ax.min, ax.max, ax.scale)?;
+        let ny = map_axis_norm(y, ay.min, ay.max, ay.scale)?;
+        Some((plot_x + nx * plot_w, plot_y + (1.0 - ny) * plot_h))
+    };
+
+    let mut svg = String::new();
+    writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}mm" height="{h}mm" viewBox="0 0 {w} {h}">"#,
+        w = spec.width_mm,
+        h = spec.height_mm
+    )
+    .unwrap();
+
+    writeln!(
+        svg,
+        r#"  <defs><clipPath id="plot-clip"><rect x="{plot_x:.3}" y="{plot_y:.3}" width="{plot_w:.3}" height="{plot_h:.3}"/></clipPath></defs>"#
+    )
+    .unwrap();
+
+    writeln!(
+        svg,
+        r##"  <rect x="0" y="0" width="{}" height="{}" fill="#ffffff"/>"##,
+        spec.width_mm, spec.height_mm
+    )
+    .unwrap();
+
+    // 1. データ系列とフィット曲線
+    svg.push_str(r#"  <g clip-path="url(#plot-clip)">"#);
+    svg.push('\n');
+
+    for (idx, (s, points)) in spec.series.iter().zip(series_data.iter()).enumerate() {
+        if !s.visible || points.is_empty() {
+            continue;
+        }
+        let ay = match s.y_target {
+            YAxisTarget::LeftY => &spec.y_axis,
+            YAxisTarget::RightR => &eff_r,
+        };
+
+        match s.plot_kind {
+            PlotKind::Bar => {
+                let base_val = match ay.scale {
+                    AxisScale::Linear => s.bar.baseline_y,
+                    AxisScale::Log10 => ay.min.max(1e-30),
+                };
+                if let Some(ny_base) = map_axis_norm(base_val, ay.min, ay.max, ay.scale) {
+                    let y_base_mm = plot_y + (1.0 - ny_base) * plot_h;
+                    let half_w = s.bar.width_mm * 0.5;
+                    for pt in points {
+                        let Some((px, py)) = to_mm_for(pt.x, pt.y, s.x_target, s.y_target) else {
+                            continue;
+                        };
+                        let bx = px + s.bar.offset_mm - half_w;
+                        let top = py.min(y_base_mm);
+                        let h = (py - y_base_mm).abs();
+                        let stroke_attr = if s.bar.stroke_width_mm > 0.0 {
+                            format!(r##"stroke="#000000" stroke-width="{:.3}""##, s.bar.stroke_width_mm)
+                        } else {
+                            r#"stroke="none""#.to_string()
+                        };
+                        writeln!(
+                            svg,
+                            r#"    <rect x="{bx:.3}" y="{top:.3}" width="{w:.3}" height="{h:.3}" fill="{col}" fill-opacity="{op:.2}" {stroke_attr}/>"#,
+                            w = s.bar.width_mm,
+                            col = s.color_hex,
+                            op = s.bar.fill_opacity
+                        )
+                        .unwrap();
+
+                        if let Some(err) = pt.y_err {
+                            write_y_error_bar(&mut svg, px + s.bar.offset_mm, pt.y, err, ay, s, (plot_y, plot_h));
+                        }
+                    }
+                }
+            }
+            PlotKind::ScatterLine => {
+                if s.line_style != LineStyle::None {
+                    let dash = match s.line_style {
+                        LineStyle::Solid | LineStyle::None => "",
+                        LineStyle::Dashed => r#" stroke-dasharray="2.4,1.2""#,
+                        LineStyle::Dotted => r#" stroke-dasharray="0.5,0.9""#,
+                        LineStyle::DashDot => r#" stroke-dasharray="2.8,0.9,0.5,0.9""#,
+                    };
+                    let mm_pts: Vec<Option<(f64, f64)>> = points
+                        .iter()
+                        .map(|pt| to_mm_for(pt.x, pt.y, s.x_target, s.y_target))
+                        .collect();
+                    for seg in expand_line_points(&mm_pts, s.line_connect) {
+                        if seg.len() >= 2 {
+                            let poly: String = seg
+                                .iter()
+                                .map(|&(px, py)| format!("{px:.3},{py:.3}"))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            writeln!(
+                                svg,
+                                r#"    <polyline points="{poly}" fill="none" stroke="{}" stroke-width="{:.3}" stroke-linejoin="round"{dash}/>"#,
+                                s.color_hex, s.line_width_mm
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+
+                for pt in points {
+                    if let Some(err) = pt.y_err {
+                        if let Some((px, _)) = to_mm_for(pt.x, pt.y, s.x_target, s.y_target) {
+                            write_y_error_bar(&mut svg, px, pt.y, err, ay, s, (plot_y, plot_h));
+                        }
+                    }
+                }
+
+                if s.marker != MarkerStyle::None {
+                    for pt in points {
+                        if let Some((px, py)) = to_mm_for(pt.x, pt.y, s.x_target, s.y_target) {
+                            write_marker(&mut svg, s.marker, px, py, s.marker_size_mm, s.marker_stroke_mm, &s.color_hex);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(Some(fit)) = fit_results.get(idx) {
+            let pts: Vec<String> = fit
+                .curve_points
+                .iter()
+                .filter_map(|&(x, y)| {
+                    to_mm_for(x, y, s.x_target, s.y_target)
+                        .map(|(px, py)| format!("{px:.3},{py:.3}"))
+                })
+                .collect();
+            if pts.len() >= 2 {
+                writeln!(
+                    svg,
+                    r#"    <polyline points="{}" fill="none" stroke="{}" stroke-width="{:.3}"/>"#,
+                    pts.join(" "),
+                    s.fit.color_hex,
+                    s.fit.line_width_mm
+                )
+                .unwrap();
+            }
+        }
+    }
+    svg.push_str("  </g>\n");
+
+    // 2. 4軸個別ライン + 目盛り + ラベル + タイトル
+    let fw = spec.frame_line_width_mm;
+    if spec.x_axis.visible {
+        writeln!(
+            svg,
+            r##"  <line x1="{plot_x:.3}" y1="{b:.3}" x2="{r:.3}" y2="{b:.3}" stroke="#000000" stroke-width="{fw:.3}"/>"##,
+            b = plot_y + plot_h,
+            r = plot_x + plot_w
+        )
+        .unwrap();
+        let (_, base_y) = axis_title_base_mm(spec, &spec.x_axis, AxisKind::X);
+        draw_horizontal_axis(
+            &mut svg,
+            &spec.x_axis,
+            (plot_x, plot_y + plot_h, plot_w),
+            1.0,
+            base_y,
+            opts.hide_axis_title == Some(AxisKind::X),
+        );
+    }
+
+    if eff_u.visible {
+        writeln!(
+            svg,
+            r##"  <line x1="{plot_x:.3}" y1="{plot_y:.3}" x2="{r:.3}" y2="{plot_y:.3}" stroke="#000000" stroke-width="{fw:.3}"/>"##,
+            r = plot_x + plot_w
+        )
+        .unwrap();
+        let (_, base_y) = axis_title_base_mm(spec, &eff_u, AxisKind::U);
+        draw_horizontal_axis(
+            &mut svg,
+            &eff_u,
+            (plot_x, plot_y, plot_w),
+            -1.0,
+            base_y,
+            opts.hide_axis_title == Some(AxisKind::U),
+        );
+    }
+
+    if spec.y_axis.visible {
+        writeln!(
+            svg,
+            r##"  <line x1="{plot_x:.3}" y1="{plot_y:.3}" x2="{plot_x:.3}" y2="{b:.3}" stroke="#000000" stroke-width="{fw:.3}"/>"##,
+            b = plot_y + plot_h
+        )
+        .unwrap();
+        let (base_x, _) = axis_title_base_mm(spec, &spec.y_axis, AxisKind::Y);
+        draw_vertical_axis(
+            &mut svg,
+            &spec.y_axis,
+            (plot_x, plot_y, plot_h),
+            -1.0,
+            base_x,
+            opts.hide_axis_title == Some(AxisKind::Y),
+        );
+    }
+
+    if eff_r.visible {
+        writeln!(
+            svg,
+            r##"  <line x1="{r:.3}" y1="{plot_y:.3}" x2="{r:.3}" y2="{b:.3}" stroke="#000000" stroke-width="{fw:.3}"/>"##,
+            r = plot_x + plot_w,
+            b = plot_y + plot_h
+        )
+        .unwrap();
+        let (base_x, _) = axis_title_base_mm(spec, &eff_r, AxisKind::R);
+        draw_vertical_axis(
+            &mut svg,
+            &eff_r,
+            (plot_x + plot_w, plot_y, plot_h),
+            1.0,
+            base_x,
+            opts.hide_axis_title == Some(AxisKind::R),
+        );
+    }
+
+    // 3. 凡例（ドラッグで移動した座標に対応）
+    if !opts.hide_legend {
+        if let Some((lx, ly, box_w, box_h)) = legend_rect_mm(spec) {
+            write_legend_svg(&mut svg, spec, lx, ly, box_w, box_h);
+        }
+    }
+
+    // 4. 自由配置の矢印・自由テキスト注釈
+    for (i, arrow) in spec.arrow_annotations.iter().enumerate() {
+        if opts.hide_arrow == Some(i) {
+            continue;
+        }
+        draw_arrow_annotation(&mut svg, arrow);
+    }
+
+    for (i, txt) in spec.text_annotations.iter().enumerate() {
+        if opts.hide_text == Some(i) {
+            continue;
+        }
+        let tspans = rich_text_to_tspans(&txt.text, txt.font_size_mm);
+        writeln!(
+            svg,
+            r#"  <text x="{x:.3}" y="{y:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" fill="{col}">{tspans}</text>"#,
+            x = txt.x_mm,
+            y = txt.y_mm,
+            fs = txt.font_size_mm,
+            col = txt.color_hex
+        )
+        .unwrap();
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+fn write_legend_svg(svg: &mut String, spec: &ProjectSpec, lx: f64, ly: f64, box_w: f64, box_h: f64) {
+    let visible_series: Vec<_> = spec.series.iter().filter(|s| s.visible).collect();
+    let fs = spec.legend_font_size_mm;
+    let scale = (fs / 3.2).max(0.4);
+    let row_h = 4.8 * scale;
+    if spec.show_legend_frame {
+        writeln!(
+            svg,
+            r##"  <rect x="{lx:.3}" y="{ly:.3}" width="{box_w:.3}" height="{box_h:.3}" fill="#ffffff" fill-opacity="0.88" stroke="#000000" stroke-width="{:.3}"/>"##,
+            0.25 * scale
+        )
+        .unwrap();
+    }
+
+    for (i, s) in visible_series.iter().enumerate() {
+        let cy = ly + 3.6 * scale + i as f64 * row_h;
+        if s.plot_kind == PlotKind::Bar {
+            let stroke_attr = if s.bar.stroke_width_mm > 0.0 {
+                format!(
+                    r##"stroke="#000000" stroke-width="{:.3}""##,
+                    s.bar.stroke_width_mm.min(0.4 * scale)
+                )
+            } else {
+                r#"stroke="none""#.to_string()
+            };
+            writeln!(
+                svg,
+                r#"  <rect x="{:.3}" y="{:.3}" width="{:.3}" height="{:.3}" fill="{}" fill-opacity="{:.2}" {stroke_attr}/>"#,
+                lx + 2.2 * scale,
+                cy - 1.3 * scale,
+                6.5 * scale,
+                2.6 * scale,
+                s.color_hex,
+                s.bar.fill_opacity
+            )
+            .unwrap();
+        } else {
+            if s.line_style != LineStyle::None {
+                let dash = match s.line_style {
+                    LineStyle::Solid | LineStyle::None => "",
+                    LineStyle::Dashed => r#" stroke-dasharray="2.0,1.0""#,
+                    LineStyle::Dotted => r#" stroke-dasharray="0.5,0.8""#,
+                    LineStyle::DashDot => r#" stroke-dasharray="2.2,0.7,0.4,0.7""#,
+                };
+                writeln!(
+                    svg,
+                    r#"  <line x1="{:.3}" y1="{cy:.3}" x2="{:.3}" y2="{cy:.3}" stroke="{}" stroke-width="{:.3}"{dash}/>"#,
+                    lx + 2.0 * scale,
+                    lx + 9.0 * scale,
+                    s.color_hex,
+                    s.line_width_mm
+                )
+                .unwrap();
+            }
+            if s.marker != MarkerStyle::None {
+                write_marker(svg, s.marker, lx + 5.5 * scale, cy, s.marker_size_mm * 0.9, s.marker_stroke_mm, &s.color_hex);
+            }
+        }
+        let name_tspans = rich_text_to_tspans(&s.name, fs);
+        writeln!(
+            svg,
+            r##"  <text x="{:.3}" y="{:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" fill="#000000">{name_tspans}</text>"##,
+            lx + 11.0 * scale,
+            cy + 1.1 * scale,
+        )
+        .unwrap();
+    }
+}
+
+/// ドラッグ中の高速オーバーレイ用に、凡例だけを描画した透過SVGとパディング・サイズ(mm)を返す
+pub fn render_legend_only_svg(spec: &ProjectSpec) -> Option<(String, f64, f64, f64, f64)> {
+    let (_, _, box_w, box_h) = legend_rect_mm(spec)?;
+    let pad_l = 2.0;
+    let pad_t = 2.0;
+    let pad_r = 24.0;
+    let pad_b = 2.0;
+    let svg_w = box_w + pad_l + pad_r;
+    let svg_h = box_h + pad_t + pad_b;
+
+    let mut svg = String::new();
+    writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w:.3}mm" height="{svg_h:.3}mm" viewBox="0 0 {svg_w:.3} {svg_h:.3}">"#
+    )
+    .unwrap();
+    write_legend_svg(&mut svg, spec, pad_l, pad_t, box_w, box_h);
+    svg.push_str("</svg>\n");
+    Some((svg, pad_l, pad_t, svg_w, svg_h))
+}
+
+fn draw_arrow_annotation(svg: &mut String, a: &ArrowAnnotation) {
+    let dx = a.x2_mm - a.x1_mm;
+    let dy = a.y2_mm - a.y1_mm;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-4 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+
+    let head = a.head_len_mm.min(len * 0.45);
+    let half_w = head * 0.38;
+
+    // 矢尻の根元まで線を引くことで、太い線でも先端が丸くはみ出さない
+    let sx = if a.head_at_start { a.x1_mm + ux * head * 0.7 } else { a.x1_mm };
+    let sy = if a.head_at_start { a.y1_mm + uy * head * 0.7 } else { a.y1_mm };
+    let ex = if a.head_at_end { a.x2_mm - ux * head * 0.7 } else { a.x2_mm };
+    let ey = if a.head_at_end { a.y2_mm - uy * head * 0.7 } else { a.y2_mm };
+
+    writeln!(
+        svg,
+        r#"  <line x1="{sx:.3}" y1="{sy:.3}" x2="{ex:.3}" y2="{ey:.3}" stroke="{col}" stroke-width="{w:.3}" stroke-linecap="round"/>"#,
+        col = a.color_hex,
+        w = a.width_mm
+    )
+    .unwrap();
+
+    if a.head_at_end {
+        let bx = a.x2_mm - ux * head;
+        let by = a.y2_mm - uy * head;
+        writeln!(
+            svg,
+            r#"  <polygon points="{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}" fill="{col}"/>"#,
+            a.x2_mm,
+            a.y2_mm,
+            bx + px * half_w,
+            by + py * half_w,
+            bx - px * half_w,
+            by - py * half_w,
+            col = a.color_hex
+        )
+        .unwrap();
+    }
+    if a.head_at_start {
+        let bx = a.x1_mm + ux * head;
+        let by = a.y1_mm + uy * head;
+        writeln!(
+            svg,
+            r#"  <polygon points="{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}" fill="{col}"/>"#,
+            a.x1_mm,
+            a.y1_mm,
+            bx + px * half_w,
+            by + py * half_w,
+            bx - px * half_w,
+            by - py * half_w,
+            col = a.color_hex
+        )
+        .unwrap();
+    }
+}
+
+fn axis_title_base_mm(spec: &ProjectSpec, axis: &AxisSpec, kind: AxisKind) -> (f64, f64) {
+    let plot_x = spec.margin_left_mm;
+    let plot_y = spec.margin_top_mm;
+    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
+    let plot_h = (spec.height_mm - spec.margin_top_mm - spec.margin_bottom_mm).max(1.0);
+    let fs = axis.title_font_size_mm;
+
+    match kind {
+        AxisKind::X => (plot_x + plot_w * 0.5, spec.height_mm - (fs * 0.76).max(3.2)),
+        AxisKind::U => (plot_x + plot_w * 0.5, (fs + 1.0).max(5.2)),
+        AxisKind::Y => ((fs + 1.0).max(5.2), plot_y + plot_h * 0.5),
+        AxisKind::R => (spec.width_mm - fs.max(4.2), plot_y + plot_h * 0.5),
+    }
+}
+
+/// 指定軸のタイトル描画位置とバウンディングボックス (x, y, w, h) を mm 単位で返す
+pub fn axis_title_rect_mm(spec: &ProjectSpec, kind: AxisKind) -> Option<(f64, f64, f64, f64)> {
+    let eff_u = effective_u_axis(spec);
+    let eff_r = effective_r_axis(spec);
+    let axis = match kind {
+        AxisKind::X => &spec.x_axis,
+        AxisKind::Y => &spec.y_axis,
+        AxisKind::U => &eff_u,
+        AxisKind::R => &eff_r,
+    };
+    if !axis.visible || axis.title.trim().is_empty() {
+        return None;
+    }
+
+    let (base_x, base_y) = axis_title_base_mm(spec, axis, kind);
+    let tx = base_x + axis.title_offset_x_mm;
+    let ty = base_y + axis.title_offset_y_mm;
+    let fs = axis.title_font_size_mm;
+    let est_w = estimate_rich_text_width_mm(&axis.title, fs);
+
+    match kind {
+        AxisKind::X | AxisKind::U => {
+            Some((tx - est_w * 0.5 - 1.5, ty - fs - 0.8, est_w + 3.0, fs * 1.35 + 1.6))
+        }
+        AxisKind::Y => Some((tx - fs - 0.8, ty - est_w * 0.5 - 1.5, fs * 1.35 + 1.6, est_w + 3.0)),
+        AxisKind::R => Some((tx - fs * 0.35 - 0.8, ty - est_w * 0.5 - 1.5, fs * 1.35 + 1.6, est_w + 3.0)),
+    }
+}
+
+/// ドラッグ中の高速オーバーレイ用に、軸タイトルのみを描画した透過SVGと原点・サイズ(mm)を返す
+pub fn render_axis_title_only_svg(spec: &ProjectSpec, kind: AxisKind) -> Option<(String, f64, f64, f64, f64)> {
+    let (bx, by, bw, bh) = axis_title_rect_mm(spec, kind)?;
+    let eff_u = effective_u_axis(spec);
+    let eff_r = effective_r_axis(spec);
+    let axis = match kind {
+        AxisKind::X => &spec.x_axis,
+        AxisKind::Y => &spec.y_axis,
+        AxisKind::U => &eff_u,
+        AxisKind::R => &eff_r,
+    };
+
+    let (base_x, base_y) = axis_title_base_mm(spec, axis, kind);
+    let pad = 10.0;
+    let origin_x = bx - pad;
+    let origin_y = by - pad;
+    let svg_w = bw + pad * 2.0;
+    let svg_h = bh + pad * 2.0;
+    let fs = axis.title_font_size_mm;
+    let tspans = rich_text_to_tspans(&axis.title, fs);
+    let tx = base_x + axis.title_offset_x_mm - origin_x;
+    let ty = base_y + axis.title_offset_y_mm - origin_y;
+
+    let mut svg = String::new();
+    writeln!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{svg_w:.3}mm" height="{svg_h:.3}mm" viewBox="0 0 {svg_w:.3} {svg_h:.3}">"#
+    )
+    .unwrap();
+
+    match kind {
+        AxisKind::X | AxisKind::U => {
+            writeln!(
+                svg,
+                r##"  <text x="{tx:.3}" y="{ty:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" text-anchor="middle" fill="#000000">{tspans}</text>"##
+            )
+            .unwrap();
+        }
+        AxisKind::Y => {
+            writeln!(
+                svg,
+                r##"  <text x="{tx:.3}" y="{ty:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" text-anchor="middle" transform="rotate(-90 {tx:.3} {ty:.3})" fill="#000000">{tspans}</text>"##
+            )
+            .unwrap();
+        }
+        AxisKind::R => {
+            writeln!(
+                svg,
+                r##"  <text x="{tx:.3}" y="{ty:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" text-anchor="middle" transform="rotate(90 {tx:.3} {ty:.3})" fill="#000000">{tspans}</text>"##
+            )
+            .unwrap();
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    Some((svg, origin_x, origin_y, svg_w, svg_h))
+}
+
+fn draw_horizontal_axis(
+    svg: &mut String,
+    axis: &AxisSpec,
+    (plot_x, axis_y, plot_w): (f64, f64, f64),
+    outward_sign: f64,
+    title_y: f64,
+    hide_title: bool,
+) {
+    let out_pad = match axis.tick_dir {
+        TickDirection::Outward => axis.major_len_mm,
+        TickDirection::Both => axis.major_len_mm * 0.5,
+        _ => 0.0,
+    };
+
+    for tick in generate_ticks(axis) {
+        let Some(nx) = map_axis_norm(tick.value, axis.min, axis.max, axis.scale) else {
+            continue;
+        };
+        if !(-1e-6..=1.0 + 1e-6).contains(&nx) {
+            continue;
+        }
+        let tx = plot_x + nx * plot_w;
+        let len = if tick.is_major { axis.major_len_mm } else { axis.minor_len_mm };
+        let sw = if tick.is_major { axis.tick_width_mm } else { axis.tick_width_mm * 0.75 };
+
+        if let Some((y1, y2)) = tick_endpoints(axis_y, outward_sign, len, axis.tick_dir) {
+            writeln!(svg, r##"  <line x1="{tx:.3}" y1="{y1:.3}" x2="{tx:.3}" y2="{y2:.3}" stroke="#000000" stroke-width="{sw:.3}"/>"##).unwrap();
+        }
+
+        if let Some(label) = tick.label {
+            let lx = tx + axis.label_offset_x_mm;
+            let ly = if outward_sign > 0.0 {
+                axis_y + out_pad + axis.label_font_size_mm + 0.8 + axis.label_offset_y_mm
+            } else {
+                axis_y - out_pad - 1.2 + axis.label_offset_y_mm
+            };
+            let tspans = rich_text_to_tspans(&label, axis.label_font_size_mm);
+            writeln!(
+                svg,
+                r##"  <text x="{lx:.3}" y="{ly:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{:.3}" text-anchor="middle" fill="#000000">{tspans}</text>"##,
+                axis.label_font_size_mm
+            )
+            .unwrap();
+        }
+    }
+
+    if !hide_title && !axis.title.trim().is_empty() {
+        let fs = axis.title_font_size_mm;
+        let tspans = rich_text_to_tspans(&axis.title, fs);
+        let tx = plot_x + plot_w * 0.5 + axis.title_offset_x_mm;
+        let ty = title_y + axis.title_offset_y_mm;
+        writeln!(
+            svg,
+            r##"  <text x="{tx:.3}" y="{ty:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" text-anchor="middle" fill="#000000">{tspans}</text>"##
+        )
+        .unwrap();
+    }
+}
+
+fn draw_vertical_axis(
+    svg: &mut String,
+    axis: &AxisSpec,
+    (axis_x, plot_y, plot_h): (f64, f64, f64),
+    outward_sign: f64,
+    title_x: f64,
+    hide_title: bool,
+) {
+    let out_pad = match axis.tick_dir {
+        TickDirection::Outward => axis.major_len_mm,
+        TickDirection::Both => axis.major_len_mm * 0.5,
+        _ => 0.0,
+    };
+
+    for tick in generate_ticks(axis) {
+        let Some(ny) = map_axis_norm(tick.value, axis.min, axis.max, axis.scale) else {
+            continue;
+        };
+        if !(-1e-6..=1.0 + 1e-6).contains(&ny) {
+            continue;
+        }
+        let ty = plot_y + (1.0 - ny) * plot_h;
+        let len = if tick.is_major { axis.major_len_mm } else { axis.minor_len_mm };
+        let sw = if tick.is_major { axis.tick_width_mm } else { axis.tick_width_mm * 0.75 };
+
+        if let Some((x1, x2)) = tick_endpoints(axis_x, outward_sign, len, axis.tick_dir) {
+            writeln!(svg, r##"  <line x1="{x1:.3}" y1="{ty:.3}" x2="{x2:.3}" y2="{ty:.3}" stroke="#000000" stroke-width="{sw:.3}"/>"##).unwrap();
+        }
+
+        if let Some(label) = tick.label {
+            let (lx, anchor) = if outward_sign < 0.0 {
+                (axis_x - out_pad - 1.4 + axis.label_offset_x_mm, "end")
+            } else {
+                (axis_x + out_pad + 1.4 + axis.label_offset_x_mm, "start")
+            };
+            let ly = ty + axis.label_font_size_mm * 0.35 + axis.label_offset_y_mm;
+            let tspans = rich_text_to_tspans(&label, axis.label_font_size_mm);
+            writeln!(
+                svg,
+                r##"  <text x="{lx:.3}" y="{ly:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{:.3}" text-anchor="{anchor}" fill="#000000">{tspans}</text>"##,
+                axis.label_font_size_mm
+            )
+            .unwrap();
+        }
+    }
+
+    if !hide_title && !axis.title.trim().is_empty() {
+        let fs = axis.title_font_size_mm;
+        let tspans = rich_text_to_tspans(&axis.title, fs);
+        let tx = title_x + axis.title_offset_x_mm;
+        let ty = plot_y + plot_h * 0.5 + axis.title_offset_y_mm;
+        let rot = if outward_sign < 0.0 { -90 } else { 90 };
+        writeln!(
+            svg,
+            r##"  <text x="{tx:.3}" y="{ty:.3}" font-family="{GRAPH_FONT_FAMILY}" font-size="{fs:.3}" text-anchor="middle" transform="rotate({rot} {tx:.3} {ty:.3})" fill="#000000">{tspans}</text>"##
+        )
+        .unwrap();
+    }
+}
+
+fn expand_line_points(mm_pts: &[Option<(f64, f64)>], connect: LineConnect) -> Vec<Vec<(f64, f64)>> {
+    let mut segments = Vec::new();
+    let mut cur: Vec<(f64, f64)> = Vec::new();
+
+    for opt in mm_pts {
+        let Some(&(x, y)) = opt.as_ref() else {
+            if !cur.is_empty() {
+                segments.push(std::mem::take(&mut cur));
+            }
+            continue;
+        };
+        if let Some(&(px, py)) = cur.last() {
+            match connect {
+                LineConnect::Straight => {}
+                LineConnect::StepPost => cur.push((x, py)),
+                LineConnect::StepMid => {
+                    let mx = (px + x) * 0.5;
+                    cur.push((mx, py));
+                    cur.push((mx, y));
+                }
+            }
+        }
+        cur.push((x, y));
+    }
+    if !cur.is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn write_y_error_bar(
+    svg: &mut String,
+    x_mm: f64,
+    y_val: f64,
+    err: f64,
+    axis: &AxisSpec,
+    series: &SeriesSpec,
+    (plot_y, plot_h): (f64, f64),
+) {
+    let eb = &series.error_bar;
+    let half_cap = eb.cap_width_mm * 0.5;
+    let col = if series.plot_kind == PlotKind::Bar { "#000000" } else { series.color_hex.as_str() };
+
+    let to_y_mm = |v: f64| -> Option<f64> {
+        map_axis_norm(v, axis.min, axis.max, axis.scale).map(|ny| plot_y + (1.0 - ny) * plot_h)
+    };
+
+    let Some(y_center_mm) = to_y_mm(y_val) else {
+        return;
+    };
+
+    let mut y_top_mm = y_center_mm;
+    let mut draw_top_cap = false;
+    if matches!(eb.direction, ErrorDirection::Both | ErrorDirection::PlusOnly) {
+        if let Some(yt) = to_y_mm(y_val + err) {
+            y_top_mm = yt;
+            draw_top_cap = eb.cap_width_mm > 0.0;
+        }
+    }
+
+    let mut y_bot_mm = y_center_mm;
+    let mut draw_bot_cap = false;
+    if matches!(eb.direction, ErrorDirection::Both | ErrorDirection::MinusOnly) {
+        let lower_val = y_val - err;
+        if axis.scale == AxisScale::Log10 && lower_val <= 0.0 {
+            y_bot_mm = plot_y + plot_h;
+            draw_bot_cap = false;
+        } else if let Some(yb) = to_y_mm(lower_val) {
+            y_bot_mm = yb;
+            draw_bot_cap = eb.cap_width_mm > 0.0;
+        }
+    }
+
+    writeln!(
+        svg,
+        r#"    <line x1="{x_mm:.3}" y1="{y_top_mm:.3}" x2="{x_mm:.3}" y2="{y_bot_mm:.3}" stroke="{col}" stroke-width="{:.3}"/>"#,
+        eb.stroke_width_mm
+    )
+    .unwrap();
+
+    if draw_top_cap {
+        writeln!(
+            svg,
+            r#"    <line x1="{:.3}" y1="{y_top_mm:.3}" x2="{:.3}" y2="{y_top_mm:.3}" stroke="{col}" stroke-width="{:.3}"/>"#,
+            x_mm - half_cap,
+            x_mm + half_cap,
+            eb.stroke_width_mm
+        )
+        .unwrap();
+    }
+    if draw_bot_cap {
+        writeln!(
+            svg,
+            r#"    <line x1="{:.3}" y1="{y_bot_mm:.3}" x2="{:.3}" y2="{y_bot_mm:.3}" stroke="{col}" stroke-width="{:.3}"/>"#,
+            x_mm - half_cap,
+            x_mm + half_cap,
+            eb.stroke_width_mm
+        )
+        .unwrap();
+    }
+}
+
+fn write_marker(svg: &mut String, style: MarkerStyle, x: f64, y: f64, r: f64, sw: f64, color: &str) {
+    match style {
+        MarkerStyle::Circle => writeln!(
+            svg,
+            r##"    <circle cx="{x:.3}" cy="{y:.3}" r="{r:.3}" fill="#ffffff" stroke="{color}" stroke-width="{sw:.3}"/>"##
+        ),
+        MarkerStyle::FilledCircle => writeln!(
+            svg,
+            r#"    <circle cx="{x:.3}" cy="{y:.3}" r="{r:.3}" fill="{color}" stroke="{color}" stroke-width="{sw:.3}"/>"#
+        ),
+        MarkerStyle::Square | MarkerStyle::FilledSquare => {
+            let s = r * 1.8;
+            let fill = if style == MarkerStyle::FilledSquare { color } else { "#ffffff" };
+            writeln!(
+                svg,
+                r#"    <rect x="{:.3}" y="{:.3}" width="{s:.3}" height="{s:.3}" fill="{fill}" stroke="{color}" stroke-width="{sw:.3}"/>"#,
+                x - s * 0.5,
+                y - s * 0.5
+            )
+        }
+        MarkerStyle::Triangle | MarkerStyle::FilledTriangle => {
+            let h = r * 1.3;
+            let fill = if style == MarkerStyle::FilledTriangle { color } else { "#ffffff" };
+            writeln!(
+                svg,
+                r#"    <polygon points="{x:.3},{:.3} {:.3},{:.3} {:.3},{:.3}" fill="{fill}" stroke="{color}" stroke-width="{sw:.3}"/>"#,
+                y - h,
+                x - h * 0.95,
+                y + h * 0.75,
+                x + h * 0.95,
+                y + h * 0.75
+            )
+        }
+        MarkerStyle::Diamond | MarkerStyle::FilledDiamond => {
+            let d = r * 1.3;
+            let fill = if style == MarkerStyle::FilledDiamond { color } else { "#ffffff" };
+            writeln!(
+                svg,
+                r#"    <polygon points="{x:.3},{:.3} {:.3},{y:.3} {x:.3},{:.3} {:.3},{y:.3}" fill="{fill}" stroke="{color}" stroke-width="{sw:.3}"/>"#,
+                y - d,
+                x + d,
+                y + d,
+                x - d
+            )
+        }
+        MarkerStyle::Plus => writeln!(
+            svg,
+            r#"    <path d="M {:.3} {y:.3} H {:.3} M {x:.3} {:.3} V {:.3}" fill="none" stroke="{color}" stroke-width="{sw:.3}"/>"#,
+            x - r,
+            x + r,
+            y - r,
+            y + r
+        ),
+        MarkerStyle::Cross => {
+            let d = r * 0.85;
+            writeln!(
+                svg,
+                r#"    <path d="M {x1:.3} {y1:.3} L {x2:.3} {y2:.3} M {x1:.3} {y2:.3} L {x2:.3} {y1:.3}" fill="none" stroke="{color}" stroke-width="{sw:.3}"/>"#,
+                x1 = x - d,
+                x2 = x + d,
+                y1 = y - d,
+                y2 = y + d
+            )
+        }
+        MarkerStyle::None => Ok(()),
+    }
+    .unwrap();
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub fn rasterize_svg_rgba8_premultiplied(
+    svg_str: &str,
+    dpi: f32,
+    fontdb: Arc<fontdb::Database>,
+) -> Result<(u32, u32, Vec<u8>), Box<dyn Error>> {
+    let opt = Options {
+        dpi,
+        font_family: "Arial".to_string(),
+        fontdb,
+        ..Default::default()
+    };
+
+    let tree = Tree::from_str(svg_str, &opt)?;
+    let size = tree.size().to_int_size();
+    let (width, height) = (size.width(), size.height());
+
+    let mut pixmap = Pixmap::new(width, height).ok_or("Pixmapの作成に失敗しました")?;
+    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    Ok((width, height, pixmap.take()))
+}
+
+pub fn rasterize_svg_rgb8(
+    svg_str: &str,
+    dpi: f32,
+    fontdb: Arc<fontdb::Database>,
+) -> Result<(u32, u32, Vec<u8>), Box<dyn Error>> {
+    let opt = Options {
+        dpi,
+        font_family: "Arial".to_string(),
+        fontdb,
+        ..Default::default()
+    };
+
+    let tree = Tree::from_str(svg_str, &opt)?;
+    let size = tree.size().to_int_size();
+    let (width, height) = (size.width(), size.height());
+
+    let mut pixmap = Pixmap::new(width, height).ok_or("Pixmapの作成に失敗しました")?;
+    pixmap.fill(Color::WHITE);
+    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+
+    let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+    for rgba in pixmap.data().as_chunks::<4>().0 {
+        rgb.extend_from_slice(&rgba[..3]);
+    }
+    Ok((width, height, rgb))
+}
+
+pub fn save_png_with_dpi(
+    path: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    dpi: f64,
+) -> Result<(), Box<dyn Error>> {
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+
+    let ppm = (dpi / 0.0254).round() as u32;
+    encoder.set_pixel_dims(Some(png::PixelDimensions {
+        xppu: ppm,
+        yppu: ppm,
+        unit: png::Unit::Meter,
+    }));
+
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgb)?;
+    Ok(())
+}
+
+pub fn save_tiff_lzw_with_dpi(
+    path: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    dpi: u32,
+) -> Result<(), Box<dyn Error>> {
+    let file = File::create(path)?;
+    let mut tiff = TiffEncoder::new(BufWriter::new(file))?;
+    let mut image = tiff.new_image_with_compression::<RGB8, _>(width, height, Lzw)?;
+
+    image.resolution_unit(ResolutionUnit::Inch);
+    image.x_resolution(Rational { n: dpi, d: 1 });
+    image.y_resolution(Rational { n: dpi, d: 1 });
+    image.write_data(rgb)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_fixed_with_digits() {
+        assert_eq!(format_fixed_with_digits(5.0, 0, 0), "5");
+        assert_eq!(format_fixed_with_digits(5.0, 2, 0), "05");
+        assert_eq!(format_fixed_with_digits(-5.0, 2, 0), "-05");
+        assert_eq!(format_fixed_with_digits(5.234, 0, 1), "5.2");
+        assert_eq!(format_fixed_with_digits(5.234, 2, 2), "05.23");
+        assert_eq!(format_fixed_with_digits(-0.0001, 0, 2), "0.00");
+        assert_eq!(format_fixed_with_digits(123.4, 2, 1), "123.4");
+    }
+
+    #[test]
+    fn test_format_tick_value_scientific() {
+        let mut ax = AxisSpec::default_x();
+        ax.label_format = TickLabelFormat::Scientific;
+        ax.label_sci_decimals = 1;
+        assert_eq!(format_tick_value(1500.0, 500.0, &ax), r"1.5\times 10^{3}");
+        assert_eq!(format_tick_value(999.9, 500.0, &ax), r"1.0\times 10^{3}");
+        ax.label_sci_decimals = 0;
+        assert_eq!(format_tick_value(2000.0, 500.0, &ax), r"2\times 10^{3}");
+    }
+
+    #[test]
+    fn test_aspect_ratio_plot_and_canvas() {
+        let mut spec = ProjectSpec {
+            aspect_ratio_basis: crate::model::AspectRatioBasis::PlotArea,
+            ..Default::default()
+        };
+        spec.apply_aspect_ratio(1.0);
+        let (pw, ph) = spec.plot_size_mm();
+        assert!((pw - ph).abs() < 1e-6);
+
+        spec.apply_aspect_ratio(16.0 / 9.0);
+        assert!((spec.current_aspect_ratio() - 16.0 / 9.0).abs() < 1e-6);
+
+        spec.aspect_ratio_basis = crate::model::AspectRatioBasis::Canvas;
+        spec.apply_aspect_ratio(4.0 / 3.0);
+        assert!((spec.width_mm / spec.height_mm - 4.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_reversed_linear_axis_and_cjk_width() {
+        let mut ax = AxisSpec::default_x();
+        ax.min = 4000.0;
+        ax.max = 400.0;
+        assert_eq!(map_axis_norm(4000.0, ax.min, ax.max, ax.scale), Some(0.0));
+        assert_eq!(map_axis_norm(400.0, ax.min, ax.max, ax.scale), Some(1.0));
+        assert_eq!(map_axis_norm(2200.0, ax.min, ax.max, ax.scale), Some(0.5));
+        let ticks = generate_ticks(&ax);
+        assert!(!ticks.is_empty());
+
+        let w_ascii = estimate_rich_text_width_mm("Sample", 3.2);
+        let w_jp = estimate_rich_text_width_mm("サンプル表示", 3.2);
+        assert!(w_jp > w_ascii);
+    }
+}
