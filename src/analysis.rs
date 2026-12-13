@@ -148,7 +148,6 @@ pub fn compute_fit(points: &[DataPoint], spec: &FitSpec) -> Result<Option<FitRes
                 let x = xmin + (xmax - xmin) * (i as f64 / n as f64);
                 (x, f(x))
             })
-            .filter(|&(_, y)| y.is_finite())
             .collect()
     };
 
@@ -164,13 +163,13 @@ pub fn compute_fit(points: &[DataPoint], spec: &FitSpec) -> Result<Option<FitRes
                 let u = (x - x_mean) / x_std;
                 coeffs_norm.iter().enumerate().map(|(k, &c)| c * u.powi(k as i32)).sum()
             };
-            let r2 = calc_r_squared(&sub, &eval);
+            let r2 = format_r_squared(&sub, &eval);
             let summary = if deg == 1 {
                 let slope = coeffs_norm[1] / x_std;
                 let intercept = coeffs_norm[0] - slope * x_mean;
-                format!("y = {slope:.4e} x + {intercept:.4e} (R² = {r2:.5})")
+                format!("y = {slope:.4e} x + {intercept:.4e} (R² = {r2})")
             } else {
-                format!("{deg}次多項式 (R² = {r2:.5})")
+                format!("{deg}次多項式 (R² = {r2})")
             };
             Ok(Some(FitResult {
                 curve_points: eval_curve(&eval),
@@ -184,10 +183,10 @@ pub fn compute_fit(points: &[DataPoint], spec: &FitSpec) -> Result<Option<FitRes
                 p[0] * (-p[1] * x).clamp(-700.0, 700.0).exp() + p[2]
             })?;
             let eval = |x: f64| p[0] * (-p[1] * x).clamp(-700.0, 700.0).exp() + p[2];
-            let r2 = calc_r_squared(&sub, &eval);
+            let r2 = format_r_squared(&sub, &eval);
             Ok(Some(FitResult {
                 curve_points: eval_curve(&eval),
-                summary: format!("a={:.3e}, b={:.3e}, c={:.3e} (R²={r2:.5})", p[0], p[1], p[2]),
+                summary: format!("a={:.3e}, b={:.3e}, c={:.3e} (R²={r2})", p[0], p[1], p[2]),
             }))
         }
         FitModelKind::Gaussian => {
@@ -205,10 +204,10 @@ pub fn compute_fit(points: &[DataPoint], spec: &FitSpec) -> Result<Option<FitRes
                 let c = p[2].abs().max(1e-9);
                 p[0] * (-0.5 * ((x - p[1]) / c).powi(2)).exp() + p[3]
             };
-            let r2 = calc_r_squared(&sub, &eval);
+            let r2 = format_r_squared(&sub, &eval);
             Ok(Some(FitResult {
                 curve_points: eval_curve(&eval),
-                summary: format!("a={:.3e}, x0={:.4}, σ={:.4}, y0={:.3e} (R²={r2:.5})", p[0], p[1], p[2].abs(), p[3]),
+                summary: format!("a={:.3e}, x0={:.4}, σ={:.4}, y0={:.3e} (R²={r2})", p[0], p[1], p[2].abs(), p[3]),
             }))
         }
         FitModelKind::Lorentzian => {
@@ -226,10 +225,10 @@ pub fn compute_fit(points: &[DataPoint], spec: &FitSpec) -> Result<Option<FitRes
                 let c = p[2].abs().max(1e-9);
                 p[0] / (1.0 + ((x - p[1]) / c).powi(2)) + p[3]
             };
-            let r2 = calc_r_squared(&sub, &eval);
+            let r2 = format_r_squared(&sub, &eval);
             Ok(Some(FitResult {
                 curve_points: eval_curve(&eval),
-                summary: format!("a={:.3e}, x0={:.4}, γ={:.4}, y0={:.3e} (R²={r2:.5})", p[0], p[1], p[2].abs(), p[3]),
+                summary: format!("a={:.3e}, x0={:.4}, γ={:.4}, y0={:.3e} (R²={r2})", p[0], p[1], p[2].abs(), p[3]),
             }))
         }
     }
@@ -328,9 +327,51 @@ fn min_max_y(pts: &[(f64, f64)]) -> (f64, f64) {
     (ymin, ymax)
 }
 
-fn calc_r_squared<F: Fn(f64) -> f64>(pts: &[(f64, f64)], f: &F) -> f64 {
-    let mean_y = pts.iter().map(|p| p.1).sum::<f64>() / pts.len() as f64;
-    let ss_tot: f64 = pts.iter().map(|p| (p.1 - mean_y).powi(2)).sum();
-    let ss_res: f64 = pts.iter().map(|&(x, y)| (y - f(x)).powi(2)).sum();
-    if ss_tot < 1e-15 { 1.0 } else { 1.0 - ss_res / ss_tot }
+fn format_r_squared<F: Fn(f64) -> f64>(pts: &[(f64, f64)], f: &F) -> String {
+    let (min, max) = min_max_y(pts);
+    if min == max {
+        return "定義なし".into();
+    }
+    // 単位を変えても結果が変わらないよう、両方の平方和を同じ尺度で計算する。
+    let center = min * 0.5 + max * 0.5;
+    let scale = (max - center).max(center - min);
+    let normalized = |y: f64| (y - center) / scale;
+    let mean = pts.iter().map(|&(_, y)| normalized(y)).sum::<f64>() / pts.len() as f64;
+    let ss_tot: f64 = pts.iter().map(|&(_, y)| (normalized(y) - mean).powi(2)).sum();
+    let ss_res: f64 = pts.iter().map(|&(x, y)| ((y - f(x)) / scale).powi(2)).sum();
+    let r2 = 1.0 - ss_res / ss_tot;
+    if !r2.is_finite() {
+        "定義なし".into()
+    } else if r2.abs() < 0.000005 {
+        "0.00000".into()
+    } else {
+        format!("{r2:.5}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_r_squared_is_independent_of_units() {
+        let spec = FitSpec {
+            model: FitModelKind::Polynomial { degree: 1 },
+            ..Default::default()
+        };
+        for scale in [1.0, 1e-9] {
+            for (ys, expected) in [
+                ([0.0, 1.0, 0.0], "0.00000"),
+                ([0.0, 0.0, 1.0], "0.75000"),
+                ([0.0, 1.0, 2.0], "1.00000"),
+                ([1.0, 1.0, 1.0], "定義なし"),
+            ] {
+                let points: Vec<_> = ys.iter().enumerate().map(|(i, y)| DataPoint {
+                    x: i as f64, y: y * scale, y_err: None,
+                }).collect();
+                let fit = compute_fit(&points, &spec).unwrap().unwrap();
+                assert!(fit.summary.ends_with(&format!("R² = {expected})")), "{}", fit.summary);
+            }
+        }
+    }
 }

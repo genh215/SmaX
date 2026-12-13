@@ -116,9 +116,10 @@ struct DragAxisTitleOverlay {
 struct SmaXApp {
     spec: ProjectSpec,
     project_path: Option<PathBuf>,
-    raw_data: Vec<Vec<DataPoint>>,
+    raw_data: Vec<Result<Vec<DataPoint>, String>>,
     series_data: Vec<Vec<DataPoint>>,
     fit_results: Vec<Option<FitResult>>,
+    series_errors: Vec<(usize, String)>,
     selected_series: Option<usize>,
     selected_text: Option<usize>,
     selected_arrow: Option<usize>,
@@ -152,6 +153,7 @@ impl SmaXApp {
             raw_data: Vec::new(),
             series_data: Vec::new(),
             fit_results: Vec::new(),
+            series_errors: Vec::new(),
             selected_series: None,
             selected_text: None,
             selected_arrow: None,
@@ -195,7 +197,9 @@ impl SmaXApp {
                 // 保存済みプロジェクトの軸範囲を維持するため初回自動調整済みとみなす
                 self.initial_auto_scaled = true;
                 self.reload_all_series_inner(ctx, false);
-                self.status_message = format!("プロジェクト読込: {}", path.display());
+                if self.series_errors.is_empty() {
+                    self.status_message = format!("プロジェクト読込: {}", path.display());
+                }
             }
             Err(e) => self.status_message = format!("TOML読込エラー: {e}"),
         }
@@ -229,7 +233,6 @@ impl SmaXApp {
         let base_dir = self.project_dir().map(|p| p.to_path_buf());
         let mut raw_loaded = Vec::with_capacity(self.spec.series.len());
         let mut watch_paths = Vec::new();
-        let mut errors = Vec::new();
         let mut first_header: Option<(Option<String>, Option<String>)> = None;
 
         for s in &self.spec.series {
@@ -240,12 +243,9 @@ impl SmaXApp {
                     if first_header.is_none() && (loaded.x_header.is_some() || loaded.y_header.is_some()) {
                         first_header = Some((loaded.x_header, loaded.y_header));
                     }
-                    raw_loaded.push(loaded.points);
+                    raw_loaded.push(Ok(loaded.points));
                 }
-                Err(e) => {
-                    errors.push(format!("{}: {e}", s.name));
-                    raw_loaded.push(Vec::new());
-                }
+                Err(e) => raw_loaded.push(Err(format!("データ読込エラー: {e}"))),
             }
         }
 
@@ -272,28 +272,34 @@ impl SmaXApp {
         };
         self.dirty = true;
 
-        if errors.is_empty() {
+        if self.series_errors.is_empty() {
             let total_pts: usize = self.series_data.iter().map(|v| v.len()).sum();
             self.status_message = format!(
                 "読込完了: {} 系列 / 計 {} 点（監視中）",
                 self.spec.series.len(),
                 total_pts
             );
-        } else {
-            self.status_message = format!("一部エラー: {}", errors.join(" / "));
         }
     }
 
     fn recompute_transforms_and_fits(&mut self) {
         self.series_data.clear();
         self.fit_results.clear();
+        self.series_errors.clear();
 
-        for (s, raw) in self.spec.series.iter().zip(self.raw_data.iter()) {
-            let transformed = match apply_transform(raw, &s.transform) {
+        for (idx, (s, raw)) in self.spec.series.iter().zip(&self.raw_data).enumerate() {
+            let result = match raw {
+                Ok(points) => apply_transform(points, &s.transform).map_err(|e| format!("数式エラー: {e}")),
+                Err(e) => Err(e.clone()),
+            };
+            let transformed = match result {
                 Ok(pts) => pts,
                 Err(e) => {
-                    self.status_message = format!("数式エラー ({}): {e}", s.name);
-                    raw.clone()
+                    // 系列の添字を保ち、失敗した系列の生データや以前のフィットを使わない。
+                    self.series_errors.push((idx, e));
+                    self.series_data.push(Vec::new());
+                    self.fit_results.push(None);
+                    continue;
                 }
             };
             let fit = match compute_fit(&transformed, &s.fit) {
@@ -306,7 +312,17 @@ impl SmaXApp {
             self.series_data.push(transformed);
             self.fit_results.push(fit);
         }
+        if !self.series_errors.is_empty() {
+            self.status_message.clear();
+        }
         self.dirty = true;
+    }
+
+    fn can_export_plot(&self) -> bool {
+        !self
+            .series_errors
+            .iter()
+            .any(|&(idx, _)| self.spec.series.get(idx).is_some_and(|s| s.visible))
     }
 
     fn fit_axis_to_all_visible(&mut self) {
@@ -680,9 +696,10 @@ impl eframe::App for SmaXApp {
 
                             if let Some(idx) = remove_idx {
                                 self.spec.series.remove(idx);
-                                if idx < self.raw_data.len() { self.raw_data.remove(idx); }
+                                if idx < self.raw_data.len() { let _ = self.raw_data.remove(idx); }
                                 if idx < self.series_data.len() { self.series_data.remove(idx); }
                                 if idx < self.fit_results.len() { self.fit_results.remove(idx); }
+                                self.series_errors.clear();
                                 self.selected_series = if self.spec.series.is_empty() {
                                     None
                                 } else {
@@ -1144,14 +1161,25 @@ impl eframe::App for SmaXApp {
                                     });
                             });
                             ui.add_space(6.0);
-                            if ui.button("SVGとして保存 (.svg)").clicked() { self.export_svg(); }
-                            if ui.button("PNGとして保存 (.png)").clicked() { self.export_raster(false); }
-                            if ui.button("TIFFとして保存 (LZW, .tif)").clicked() { self.export_raster(true); }
+                            let can_export = self.can_export_plot();
+                            if !can_export {
+                                ui.label("出力するには、エラーのある系列を修正するか非表示にしてください。");
+                            }
+                            ui.add_enabled_ui(can_export, |ui| {
+                                if ui.button("SVGとして保存 (.svg)").clicked() { self.export_svg(); }
+                                if ui.button("PNGとして保存 (.png)").clicked() { self.export_raster(false); }
+                                if ui.button("TIFFとして保存 (LZW, .tif)").clicked() { self.export_raster(true); }
+                            });
                         }
                     }
 
                     ui.add_space(10.0);
                     ui.separator();
+                    for (idx, error) in &self.series_errors {
+                        if let Some(s) = self.spec.series.get(*idx) {
+                            ui.colored_label(ui.visuals().error_fg_color, format!("{} — {error}", s.name));
+                        }
+                    }
                     ui.small(&self.status_message);
                 });
 
@@ -1855,4 +1883,51 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|cc| Ok(Box::new(SmaXApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_formula_survives_reload_without_plotting_raw_data() {
+        let dir = std::env::temp_dir().join(format!("smax-formula-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let csv = dir.join("values.csv");
+        let project = dir.join("project.toml");
+        fs::write(&csv, "0,1\n1,3\n2,5\n").unwrap();
+        let mut spec = ProjectSpec::default();
+        let mut s = SeriesSpec::new_for_file(&csv, 0);
+        s.fit.model = FitModelKind::Polynomial { degree: 1 };
+        let valid = s.clone();
+        s.transform.y_scale = 10.0;
+        s.transform.y_expr = "y+".into();
+        spec.series = vec![s, valid];
+        spec.save_toml(&project, None).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = SmaXApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.open_project_toml(project.clone(), &ctx);
+        assert!(app.series_errors[0].1.contains("数式エラー"));
+        assert!(!app.can_export_plot());
+        app.reload_all_series(&ctx);
+        assert_eq!(app.series_errors[0].0, 0);
+        assert!(app.series_data[0].is_empty() && app.fit_results[0].is_none());
+        assert_eq!(app.series_data[1][0].y, 1.0);
+        assert!(app.fit_results[1].is_some());
+
+        app.spec.series[0].visible = false;
+        assert!(app.can_export_plot());
+        app.spec.series[0].visible = true;
+        app.spec.series[0].transform.y_expr = "y+1".into();
+        app.recompute_transforms_and_fits();
+        assert!(app.series_errors.is_empty() && app.can_export_plot());
+        assert_eq!(app.series_data[0][0].y, 11.0);
+        assert!(app.fit_results[0].is_some());
+
+        drop(app);
+        fs::remove_file(csv).unwrap();
+        fs::remove_file(project).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 }

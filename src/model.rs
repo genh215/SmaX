@@ -736,40 +736,30 @@ pub fn load_xy_data_with_header(
     })
 }
 
-fn split_header_fields(line: &str) -> Vec<String> {
-    if line.contains(',') {
-        let mut fields = Vec::new();
-        let mut cur = String::new();
-        let mut in_quotes = false;
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => {
-                    if in_quotes && chars.peek() == Some(&'"') {
-                        cur.push('"');
-                        chars.next();
-                    } else {
-                        in_quotes = !in_quotes;
-                    }
-                }
-                ',' if !in_quotes => {
-                    fields.push(cur.trim().to_string());
-                    cur.clear();
-                }
-                _ => cur.push(c),
-            }
+fn split_fields(line: &str) -> Vec<&str> {
+    // 引用符の外にある最初の区切り文字を使う。連続する "" では引用状態が元に戻る。
+    let mut quoted = false;
+    let delimiter = line.chars().find(|&c| {
+        if c == '"' {
+            quoted = !quoted;
         }
-        fields.push(cur.trim().to_string());
-        fields
-    } else if line.contains('\t') {
-        line.split('\t')
-            .map(|s| s.trim().trim_matches('"').trim().to_string())
-            .collect()
-    } else {
-        line.split_whitespace()
-            .map(|s| s.trim_matches('"').to_string())
-            .collect()
-    }
+        !quoted && matches!(c, ',' | '\t')
+    });
+    let Some(delimiter) = delimiter else {
+        return line.split_whitespace().map(|s| s.trim_matches('"')).collect();
+    };
+
+    line.split(|c| {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        !quoted && c == delimiter
+    })
+    .map(|field| {
+        let s = field.trim();
+        s.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(s).trim()
+    })
+    .collect()
 }
 
 /// 1行目（空行を除く先頭行）から X/Y 列のヘッダー文字列を抽出する。
@@ -784,17 +774,17 @@ pub fn extract_xy_header(content: &str, series: &SeriesSpec) -> (Option<String>,
     let Some(first_line) = normalized
         .lines()
         .skip(series.skip_lines)
-        .map(|l| l.trim().trim_start_matches('\u{feff}'))
-        .find(|l| !l.is_empty())
+        .map(|l| l.trim_start_matches([' ', '\u{feff}']))
+        .find(|l| !l.trim().is_empty())
     else {
         return (None, None);
     };
 
-    if first_line.starts_with('#') {
+    if first_line.trim_start().starts_with('#') {
         return (None, None);
     }
 
-    let fields = split_header_fields(first_line);
+    let fields = split_fields(first_line);
     let x_idx = series.x_col.saturating_sub(1);
     let y_idx = series.y_col.saturating_sub(1);
 
@@ -811,8 +801,8 @@ pub fn extract_xy_header(content: &str, series: &SeriesSpec) -> (Option<String>,
         return (None, None);
     }
 
-    let x_hdr = (!x_raw.is_empty() && !x_is_num).then(|| x_raw.to_string());
-    let y_hdr = (!y_raw.is_empty() && !y_is_num).then(|| y_raw.to_string());
+    let x_hdr = (!x_raw.is_empty() && !x_is_num).then(|| x_raw.replace("\"\"", "\""));
+    let y_hdr = (!y_raw.is_empty() && !y_is_num).then(|| y_raw.replace("\"\"", "\""));
     (x_hdr, y_hdr)
 }
 
@@ -832,26 +822,11 @@ fn parse_xy_text(content: &str, series: &SeriesSpec) -> Vec<DataPoint> {
     let mut valid_row_count = 0usize;
 
     for line in normalized.lines().skip(series.skip_lines) {
-        let trimmed = line.trim().trim_start_matches('\u{feff}');
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let line = line.trim_start_matches([' ', '\u{feff}']);
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = if trimmed.contains(',') {
-            trimmed
-                .split(',')
-                .map(|s| s.trim().trim_matches('"').trim())
-                .collect()
-        } else if trimmed.contains('\t') {
-            trimmed
-                .split('\t')
-                .map(|s| s.trim().trim_matches('"').trim())
-                .collect()
-        } else {
-            trimmed
-                .split_whitespace()
-                .map(|s| s.trim_matches('"'))
-                .collect()
-        };
+        let cols = split_fields(line);
 
         if let (Some(&xs), Some(&ys)) = (cols.get(x_idx), cols.get(y_idx)) {
             if let (Ok(x), Ok(y)) = (xs.parse::<f64>(), ys.parse::<f64>()) {
@@ -949,6 +924,26 @@ mod tests {
         let (xh, yh) = extract_xy_header("\"1.5\",\"2.5\"\n3.0,4.0\n", &s);
         assert_eq!(xh, None);
         assert_eq!(yh, None);
+    }
+
+    #[test]
+    fn quoted_csv_and_leading_empty_tsv_keep_column_indices() {
+        let mut s = SeriesSpec::new_for_file(Path::new("test.csv"), 0);
+        s.x_col = 2;
+        s.y_col = 3;
+        s.y_err_col = 4;
+        for data in [
+            "ID,X,Y,Err\n\"A,1\",2,30,0.5\n\"B\"\",2\",3,50,0.6\n",
+            "\tX\tY\tErr\n\t2\t30\t0.5\n\"B,2\"\t3\t50\t0.6\n",
+        ] {
+            assert_eq!(extract_xy_header(data, &s), (Some("X".into()), Some("Y".into())));
+            let points = parse_xy_text(data, &s);
+            assert_eq!(points.len(), 2);
+            assert_eq!((points[0].x, points[0].y, points[0].y_err), (2.0, 30.0, Some(0.5)));
+            assert_eq!((points[1].x, points[1].y, points[1].y_err), (3.0, 50.0, Some(0.6)));
+        }
+        let header = "ID,\"X, \"\"unit\"\"\",Y,Err";
+        assert_eq!(extract_xy_header(header, &s).0.as_deref(), Some("X, \"unit\""));
     }
 
     #[test]

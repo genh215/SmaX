@@ -168,12 +168,20 @@ fn format_linear_tick(v: f64, step: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
-    let decimals = if step >= 1.0 {
-        0
-    } else {
-        (-step.log10().floor()).clamp(0.0, 6.0) as usize
-    };
-    format!("{v:.decimals$}")
+    // 0.25 や 2.5 など、間隔そのものを表せる小数桁数を求める。
+    let decimals = (0..=16)
+        .find(|&d| {
+            let scaled = step * 10f64.powi(d);
+            (scaled - scaled.round()).abs() <= 8.0 * f64::EPSILON * scaled.abs()
+        })
+        .unwrap_or(16);
+    if decimals <= 6 {
+        let digits = decimals as usize;
+        return format!("{v:.digits$}");
+    }
+    // 指数表記でも、隣り合う目盛りの差を表せるだけの仮数桁を残す。
+    let exp = v.abs().log10().floor() as i32;
+    format_scientific_tick(v, (decimals + exp).clamp(0, 16) as usize)
 }
 
 fn format_fixed_with_digits(v: f64, int_digits: usize, dec_digits: usize) -> String {
@@ -206,26 +214,26 @@ fn format_fixed_with_digits(v: f64, int_digits: usize, dec_digits: usize) -> Str
     }
 }
 
+fn format_scientific_tick(v: f64, d: usize) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let mut exp = v.abs().log10().floor() as i32;
+    let mut mant = v / 10f64.powi(exp);
+    // 丸めで仮数が 10.0 以上になった場合は指数を繰り上げる
+    let scale = 10f64.powi(d as i32);
+    if (mant.abs() * scale).round() / scale >= 10.0 {
+        mant /= 10.0;
+        exp += 1;
+    }
+    format!("{mant:.d$}\\times 10^{{{exp}}}")
+}
+
 fn format_tick_value(v: f64, step: f64, axis: &AxisSpec) -> String {
     match axis.label_format {
         TickLabelFormat::Auto => format_linear_tick(v, step),
         TickLabelFormat::Fixed(d) => format_fixed_with_digits(v, axis.label_int_digits, d),
-        TickLabelFormat::Scientific => {
-            if v == 0.0 {
-                "0".to_string()
-            } else {
-                let d = axis.label_sci_decimals.min(6);
-                let mut exp = v.abs().log10().floor() as i32;
-                let mut mant = v / 10f64.powi(exp);
-                // 丸めで仮数が 10.0 以上になった場合は指数を繰り上げる
-                let scale = 10f64.powi(d as i32);
-                if (mant.abs() * scale).round() / scale >= 10.0 {
-                    mant /= 10.0;
-                    exp += 1;
-                }
-                format!("{mant:.d$}\\times 10^{{{exp}}}")
-            }
-        }
+        TickLabelFormat::Scientific => format_scientific_tick(v, axis.label_sci_decimals.min(6)),
     }
 }
 
@@ -623,15 +631,20 @@ pub fn render_svg_with_options(
         }
 
         if let Some(Some(fit)) = fit_results.get(idx) {
-            let pts: Vec<String> = fit
+            // 対数軸で描けない点や非有限値を区切りとして残し、両側を結ばない。
+            let mm_pts: Vec<_> = fit
                 .curve_points
                 .iter()
-                .filter_map(|&(x, y)| {
+                .map(|&(x, y)| {
                     to_mm_for(x, y, s.x_target, s.y_target)
-                        .map(|(px, py)| format!("{px:.3},{py:.3}"))
+                        .filter(|(px, py)| px.is_finite() && py.is_finite())
                 })
                 .collect();
-            if pts.len() >= 2 {
+            for segment in expand_line_points(&mm_pts, LineConnect::Straight) {
+                if segment.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<_> = segment.iter().map(|(px, py)| format!("{px:.3},{py:.3}")).collect();
                 writeln!(
                     svg,
                     r#"    <polyline points="{}" fill="none" stroke="{}" stroke-width="{:.3}"/>"#,
@@ -1400,6 +1413,54 @@ pub fn save_tiff_lzw_with_dpi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_fit_does_not_bridge_nonpositive_values() {
+        let mut spec = ProjectSpec::default();
+        spec.x_axis.min = -2.2;
+        spec.x_axis.max = 2.2;
+        spec.y_axis.min = 0.01;
+        spec.y_axis.max = 10.0;
+        spec.y_axis.scale = AxisScale::Log10;
+        let mut series = SeriesSpec::new_for_file(Path::new("parabola.csv"), 0);
+        series.line_style = LineStyle::None;
+        series.fit.model = crate::analysis::FitModelKind::Polynomial { degree: 2 };
+        let points: Vec<_> = [-2.0, -1.5, 0.0, 1.5, 2.0].into_iter()
+            .map(|x| DataPoint { x, y: x * x - 1.0201, y_err: None })
+            .collect();
+        let fits = [crate::analysis::compute_fit(&points, &series.fit).unwrap()];
+        let data = [points];
+        spec.series.push(series);
+        let svg = render_svg(&spec, &data, &fits);
+        assert_eq!(svg.matches("<polyline ").count(), 2);
+
+        spec.y_axis.scale = AxisScale::Linear;
+        let svg = render_svg(&spec, &data, &fits);
+        assert_eq!(svg.matches("<polyline ").count(), 1);
+    }
+
+    #[test]
+    fn auto_tick_labels_preserve_fractional_steps_and_small_values() {
+        let labels = |axis: &AxisSpec| {
+            generate_ticks(axis).into_iter().filter_map(|tick| tick.label).collect::<Vec<_>>()
+        };
+        let mut axis = AxisSpec::default_x();
+        axis.max = 1.0;
+        axis.auto_ticks = false;
+        axis.major_step = 0.25;
+        assert_eq!(labels(&axis), ["0", "0.25", "0.50", "0.75", "1.00"]);
+        assert_eq!(format_linear_tick(-2.5, 2.5), "-2.5");
+        assert_eq!(format_linear_tick(0.3, 0.1 + 0.2), "0.3");
+
+        axis.auto_ticks = true;
+        axis.max = 1e-9;
+        let small = labels(&axis);
+        assert_eq!(small.len(), 6);
+        assert_eq!(small[0], "0");
+        assert_eq!(small[1], r"2\times 10^{-10}");
+        assert!(small[1..].iter().all(|s| s.contains(r"\times")));
+        assert!(small.windows(2).all(|pair| pair[0] != pair[1]));
+    }
 
     #[test]
     fn test_format_fixed_with_digits() {
