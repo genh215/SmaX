@@ -54,8 +54,40 @@ impl TickDirection {
 pub enum TickLabelFormat {
     #[default]
     Auto,
+    Plain,
     Fixed(usize),
     Scientific,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LogTickMode {
+    /// 10^n ごと（10^0, 10^1, 10^2...）
+    #[default]
+    Decades,
+    /// 1・5 系列（1, 5, 10, 50, 100...）
+    OneFive,
+    /// 1・2・5 系列（1, 2, 5, 10, 20, 50, 100...）
+    OneTwoFive,
+    /// 等間隔刻み（例: 5刻み → 5, 10, 15, 20...）
+    LinearStep,
+}
+
+impl LogTickMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Decades => "10^n ごと",
+            Self::OneFive => "1・5 刻み (1, 5, 10, 50...)",
+            Self::OneTwoFive => "1・2・5 刻み (1, 2, 5, 10...)",
+            Self::LinearStep => "等間隔刻み (例: 5刻み)",
+        }
+    }
+
+    pub const ALL: [Self; 4] = [
+        Self::Decades,
+        Self::OneFive,
+        Self::OneTwoFive,
+        Self::LinearStep,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +137,10 @@ pub struct AxisSpec {
     pub auto_ticks: bool,
     pub major_step: f64,
     pub minor_divisions: usize,
+    #[serde(default)]
+    pub log_tick_mode: LogTickMode,
+    #[serde(default = "default_true")]
+    pub log_show_minor: bool,
     pub major_len_mm: f64,
     pub minor_len_mm: f64,
     pub tick_width_mm: f64,
@@ -154,6 +190,8 @@ impl AxisSpec {
             auto_ticks: true,
             major_step: 2.0,
             minor_divisions: 2,
+            log_tick_mode: LogTickMode::Decades,
+            log_show_minor: true,
             major_len_mm: 1.8,
             minor_len_mm: 1.0,
             tick_width_mm: 0.30,

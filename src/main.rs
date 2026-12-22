@@ -19,14 +19,15 @@ use resvg::usvg::fontdb;
 use analysis::{apply_transform, compute_fit, FitModelKind, FitResult};
 use model::{
     load_xy_data_with_header, ArrowAnnotation, AspectRatioBasis, AxisKind, AxisScale, AxisSpec,
-    DataPoint, ErrorDirection, LineConnect, LineStyle, MarkerStyle, PlotKind, ProjectSpec,
-    SeriesSpec, TextAnnotation, TickDirection, TickLabelFormat, XAxisTarget, YAxisTarget,
+    DataPoint, ErrorDirection, LineConnect, LineStyle, LogTickMode, MarkerStyle, PlotKind,
+    ProjectSpec, SeriesSpec, TextAnnotation, TickDirection, TickLabelFormat, XAxisTarget,
+    YAxisTarget,
 };
 use render::{
-    axis_title_rect_mm, estimate_rich_text_width_mm, expand_commands, legend_rect_mm,
+    axis_title_rect_mm, effective_margins_mm, estimate_rich_text_width_mm, legend_rect_mm,
     rasterize_svg_rgb8, rasterize_svg_rgba8_premultiplied, render_axis_title_only_svg,
-    render_legend_only_svg, render_svg, render_svg_with_options, save_png_with_dpi,
-    save_tiff_lzw_with_dpi, RenderOptions,
+    render_legend_only_svg, render_svg, render_svg_with_options, rich_text_spans,
+    save_png_with_dpi, save_tiff_lzw_with_dpi, RenderOptions,
 };
 
 struct MultiFileWatcher {
@@ -133,6 +134,7 @@ struct SmaXApp {
     preview_texture: Option<egui::TextureHandle>,
     initial_auto_scaled: bool,
     show_markup_cheatsheet: bool,
+    confirm_reset: bool,
     dirty: bool,
     export_dpi: u32,
     status_message: String,
@@ -167,6 +169,7 @@ impl SmaXApp {
             preview_texture: None,
             initial_auto_scaled: false,
             show_markup_cheatsheet: false,
+            confirm_reset: false,
             dirty: true,
             export_dpi: 600,
             status_message: "CSV/TSV または .toml をドロップして開始".to_string(),
@@ -188,11 +191,61 @@ impl SmaXApp {
         self.reload_all_series(ctx);
     }
 
+    fn update_window_title(&self, ctx: &egui::Context) {
+        let ver = env!("CARGO_PKG_VERSION");
+        let title = match self
+            .project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy())
+        {
+            Some(name) => format!("SmaX v{ver} — {name}"),
+            None => format!("SmaX v{ver}"),
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+
+    fn request_reset(&mut self, ctx: &egui::Context) {
+        let is_empty = self.spec.series.is_empty()
+            && self.spec.text_annotations.is_empty()
+            && self.spec.arrow_annotations.is_empty()
+            && self.project_path.is_none();
+        if is_empty {
+            self.reset_new_project(ctx);
+        } else {
+            self.confirm_reset = true;
+        }
+    }
+
+    fn reset_new_project(&mut self, ctx: &egui::Context) {
+        self.spec = ProjectSpec::load_default_or_builtin();
+        self.project_path = None;
+        self.raw_data.clear();
+        self.series_data.clear();
+        self.fit_results.clear();
+        self.series_errors.clear();
+        self.selected_series = None;
+        self.selected_text = None;
+        self.selected_arrow = None;
+        self.active_tab = InspectorTab::Series;
+        self.drag_target = DragTarget::None;
+        self.drag_legend_overlay = None;
+        self.drag_axis_title_overlay = None;
+        self.watcher = None;
+        self.reload_at = None;
+        self.initial_auto_scaled = false;
+        self.confirm_reset = false;
+        self.dirty = true;
+        self.status_message = "新規リセットしました。CSV/TSV または .toml をドロップして開始".to_string();
+        self.update_window_title(ctx);
+    }
+
     fn open_project_toml(&mut self, path: PathBuf, ctx: &egui::Context) {
         match ProjectSpec::load_toml(&path) {
             Ok(spec) => {
                 self.spec = spec;
                 self.project_path = Some(path.clone());
+                self.update_window_title(ctx);
                 self.selected_series = if self.spec.series.is_empty() { None } else { Some(0) };
                 // 保存済みプロジェクトの軸範囲を維持するため初回自動調整済みとみなす
                 self.initial_auto_scaled = true;
@@ -205,7 +258,7 @@ impl SmaXApp {
         }
     }
 
-    fn save_project_toml(&mut self, save_as: bool) {
+    fn save_project_toml(&mut self, save_as: bool, ctx: &egui::Context) {
         let target = if !save_as { self.project_path.clone() } else { None }.or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("SmaX Project (TOML)", &["toml"])
@@ -218,6 +271,7 @@ impl SmaXApp {
             match self.spec.save_toml(&path, prev_dir.as_deref()) {
                 Ok(_) => {
                     self.project_path = Some(path.clone());
+                    self.update_window_title(ctx);
                     self.status_message = format!("プロジェクト保存完了: {}", path.display());
                 }
                 Err(e) => self.status_message = format!("TOML保存エラー: {e}"),
@@ -365,7 +419,12 @@ impl SmaXApp {
                 self.preview_texture = Some(ctx.load_texture("graph_preview", image, egui::TextureOptions::LINEAR));
                 self.dirty = false;
             }
-            Err(e) => self.status_message = format!("プレビュー生成エラー: {e}"),
+            Err(e) => {
+                self.status_message = format!("プレビュー生成エラー: {e}");
+                // 失敗が続く限り毎フレーム再ラスタライズされないよう、dirtyを落として
+                // 次に何かが変わったときだけ再試行する
+                self.dirty = false;
+            }
         }
     }
 
@@ -514,19 +573,19 @@ impl SmaXApp {
     }
 
     fn export_raster(&mut self, is_tiff: bool) {
+        let dpi = self.export_dpi;
         let (filter_name, ext, default_name) = if is_tiff {
-            ("TIFF Image (LZW)", "tif", "graph_600dpi.tif")
+            ("TIFF Image (LZW)", "tif", format!("graph_{dpi}dpi.tif"))
         } else {
-            ("PNG Image", "png", "graph_600dpi.png")
+            ("PNG Image", "png", format!("graph_{dpi}dpi.png"))
         };
 
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(filter_name, &[ext])
-            .set_file_name(default_name)
+            .set_file_name(&default_name)
             .save_file()
         {
             let svg = render_svg(&self.spec, &self.series_data, &self.fit_results);
-            let dpi = self.export_dpi;
             let res = rasterize_svg_rgb8(&svg, dpi as f32, Arc::clone(&self.fontdb)).and_then(|(w, h, rgb)| {
                 if is_tiff {
                     save_tiff_lzw_with_dpi(&path, w, h, &rgb, dpi)?;
@@ -609,6 +668,7 @@ fn fit_axis_pair(
     }
 }
 
+#[derive(Clone, Copy)]
 enum AxisTargetWrap {
     X(XAxisTarget),
     Y(YAxisTarget),
@@ -639,9 +699,11 @@ impl eframe::App for SmaXApp {
         }
 
         egui::SidePanel::left("controls")
-            .default_width(330.0)
+            .default_width(370.0)
+            .min_width(350.0)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Series, "系列");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::XAxis, "X軸");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::YAxis, "Y軸");
@@ -650,15 +712,38 @@ impl eframe::App for SmaXApp {
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Annot, "注釈");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Frame, "枠");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Export, "出力");
-                    if ui.small_button("? 記号・書式").on_hover_text("特殊文字・斜体・上付/下付チートシートを表示").clicked() {
-                        self.show_markup_cheatsheet = !self.show_markup_cheatsheet;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("リセット").on_hover_text("現在のグラフを初期化して新規開始").clicked() {
+                            self.request_reset(ctx);
+                        }
+                    });
                 });
                 ui.separator();
 
                 let mut visual_changed = false;
                 let mut reload_needed = false;
                 let mut recalc_needed = false;
+
+                egui::TopBottomPanel::bottom("controls_footer")
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        for (idx, error) in &self.series_errors {
+                            if let Some(s) = self.spec.series.get(*idx) {
+                                ui.colored_label(ui.visuals().error_fg_color, format!("{} — {error}", s.name));
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button("? 記号・書式")
+                                .on_hover_text("特殊文字・斜体・上付/下付チートシートを表示")
+                                .clicked()
+                            {
+                                self.show_markup_cheatsheet = !self.show_markup_cheatsheet;
+                            }
+                            ui.small(&self.status_message);
+                        });
+                    });
 
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     match self.active_tab {
@@ -675,8 +760,10 @@ impl eframe::App for SmaXApp {
                                 }
                             });
 
+                            let series_len = self.spec.series.len();
                             let mut remove_idx = None;
-                            for idx in 0..self.spec.series.len() {
+                            let mut swap_pair: Option<(usize, usize)> = None;
+                            for idx in 0..series_len {
                                 let is_selected = self.selected_series == Some(idx);
                                 ui.horizontal(|ui| {
                                     visual_changed |= ui.checkbox(&mut self.spec.series[idx].visible, "").changed();
@@ -688,10 +775,42 @@ impl eframe::App for SmaXApp {
                                     if ui.selectable_label(is_selected, label).clicked() {
                                         self.selected_series = Some(idx);
                                     }
-                                    if ui.small_button("×").clicked() {
+                                    if ui.add_enabled(idx > 0, egui::Button::new("↑").small()).on_hover_text("上へ移動").clicked() {
+                                        swap_pair = Some((idx - 1, idx));
+                                    }
+                                    if ui.add_enabled(idx + 1 < series_len, egui::Button::new("↓").small()).on_hover_text("下へ移動").clicked() {
+                                        swap_pair = Some((idx, idx + 1));
+                                    }
+                                    if ui.small_button("×").on_hover_text("系列を削除").clicked() {
                                         remove_idx = Some(idx);
                                     }
                                 });
+                            }
+
+                            if let Some((a, b)) = swap_pair {
+                                self.spec.series.swap(a, b);
+                                if a < self.raw_data.len() && b < self.raw_data.len() {
+                                    self.raw_data.swap(a, b);
+                                }
+                                if a < self.series_data.len() && b < self.series_data.len() {
+                                    self.series_data.swap(a, b);
+                                }
+                                if a < self.fit_results.len() && b < self.fit_results.len() {
+                                    self.fit_results.swap(a, b);
+                                }
+                                for (err_idx, _) in &mut self.series_errors {
+                                    if *err_idx == a {
+                                        *err_idx = b;
+                                    } else if *err_idx == b {
+                                        *err_idx = a;
+                                    }
+                                }
+                                if self.selected_series == Some(a) {
+                                    self.selected_series = Some(b);
+                                } else if self.selected_series == Some(b) {
+                                    self.selected_series = Some(a);
+                                }
+                                visual_changed = true;
                             }
 
                             if let Some(idx) = remove_idx {
@@ -708,6 +827,8 @@ impl eframe::App for SmaXApp {
                                 reload_needed = true;
                             }
 
+                            let mut assigned_top_u = false;
+                            let mut assigned_right_r = false;
                             if let Some(idx) = self.selected_series {
                                 if let Some(s) = self.spec.series.get_mut(idx) {
                                     ui.add_space(6.0);
@@ -715,17 +836,20 @@ impl eframe::App for SmaXApp {
                                         ui.horizontal(|ui| {
                                             ui.label("凡例名:");
                                             visual_changed |= ui.text_edit_singleline(&mut s.name).changed();
-                                            if ui.small_button("?").on_hover_text("記号・書式チートシート").clicked() {
-                                                self.show_markup_cheatsheet = !self.show_markup_cheatsheet;
-                                            }
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label("割当軸:");
                                             visual_changed |= ui.selectable_value(&mut s.x_target, XAxisTarget::BottomX, "下(X)").changed();
-                                            visual_changed |= ui.selectable_value(&mut s.x_target, XAxisTarget::TopU, "上(U)").changed();
+                                            if ui.selectable_value(&mut s.x_target, XAxisTarget::TopU, "上(U)").changed() {
+                                                assigned_top_u = true;
+                                                visual_changed = true;
+                                            }
                                             ui.separator();
                                             visual_changed |= ui.selectable_value(&mut s.y_target, YAxisTarget::LeftY, "左(Y)").changed();
-                                            visual_changed |= ui.selectable_value(&mut s.y_target, YAxisTarget::RightR, "右(R)").changed();
+                                            if ui.selectable_value(&mut s.y_target, YAxisTarget::RightR, "右(R)").changed() {
+                                                assigned_right_r = true;
+                                                visual_changed = true;
+                                            }
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label("X列:");
@@ -875,12 +999,29 @@ impl eframe::App for SmaXApp {
                                                 ui.label("太さ(mm):");
                                                 visual_changed |= ui.add(egui::DragValue::new(&mut s.fit.line_width_mm).speed(0.05).range(0.1..=3.0)).changed();
                                             });
-                                            recalc_needed |= ui.checkbox(&mut s.fit.use_range, "範囲を指定 (トリミング)").changed();
+                                            if ui.checkbox(&mut s.fit.use_range, "範囲を指定 (トリミング)").changed() {
+                                                if s.fit.use_range {
+                                                    if let Some(pts) = self.series_data.get(idx) {
+                                                        if !pts.is_empty() {
+                                                            let in_range = pts
+                                                                .iter()
+                                                                .filter(|p| p.x >= s.fit.range_min && p.x <= s.fit.range_max)
+                                                                .count();
+                                                            if in_range < 3 || s.fit.range_min >= s.fit.range_max {
+                                                                s.fit.range_min = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+                                                                s.fit.range_max = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                recalc_needed = true;
+                                            }
                                             if s.fit.use_range {
+                                                let fit_speed = ((s.fit.range_max - s.fit.range_min).abs() * 0.01).clamp(1e-9, 100.0);
                                                 ui.horizontal(|ui| {
-                                                    recalc_needed |= ui.add(egui::DragValue::new(&mut s.fit.range_min).speed(0.5)).changed();
+                                                    recalc_needed |= ui.add(egui::DragValue::new(&mut s.fit.range_min).speed(fit_speed).max_decimals(6)).changed();
                                                     ui.label("〜");
-                                                    recalc_needed |= ui.add(egui::DragValue::new(&mut s.fit.range_max).speed(0.5)).changed();
+                                                    recalc_needed |= ui.add(egui::DragValue::new(&mut s.fit.range_max).speed(fit_speed).max_decimals(6)).changed();
                                                 });
                                             }
                                             if let Some(Some(res)) = self.fit_results.get(idx) {
@@ -888,6 +1029,22 @@ impl eframe::App for SmaXApp {
                                             }
                                         });
                                     });
+                                }
+                            }
+                            if assigned_top_u {
+                                self.spec.u_axis.visible = true;
+                                if self.spec.sync_u_with_x {
+                                    self.spec.sync_u_with_x = false;
+                                    self.spec.u_axis.show_labels = true;
+                                    fit_axis_pair(&mut self.spec.u_axis, XAxisTarget::TopU, &self.spec.series, &self.series_data);
+                                }
+                            }
+                            if assigned_right_r {
+                                self.spec.r_axis.visible = true;
+                                if self.spec.sync_r_with_y {
+                                    self.spec.sync_r_with_y = false;
+                                    self.spec.r_axis.show_labels = true;
+                                    fit_axis_pair(&mut self.spec.r_axis, YAxisTarget::RightR, &self.spec.series, &self.series_data);
                                 }
                             }
                         }
@@ -900,7 +1057,6 @@ impl eframe::App for SmaXApp {
                                 XAxisTarget::BottomX,
                                 (&self.spec.series, &self.series_data),
                                 true,
-                                &mut self.show_markup_cheatsheet,
                             );
                         }
                         InspectorTab::YAxis => {
@@ -912,7 +1068,6 @@ impl eframe::App for SmaXApp {
                                 YAxisTarget::LeftY,
                                 (&self.spec.series, &self.series_data),
                                 true,
-                                &mut self.show_markup_cheatsheet,
                             );
                         }
                         InspectorTab::UAxis => {
@@ -927,7 +1082,6 @@ impl eframe::App for SmaXApp {
                                     XAxisTarget::TopU,
                                     (&self.spec.series, &self.series_data),
                                     false,
-                                    &mut self.show_markup_cheatsheet,
                                 );
                             }
                         }
@@ -943,7 +1097,6 @@ impl eframe::App for SmaXApp {
                                     YAxisTarget::RightR,
                                     (&self.spec.series, &self.series_data),
                                     false,
-                                    &mut self.show_markup_cheatsheet,
                                 );
                             }
                         }
@@ -985,12 +1138,7 @@ impl eframe::App for SmaXApp {
                             if let Some(i) = self.selected_text {
                                 if let Some(t) = self.spec.text_annotations.get_mut(i) {
                                     ui.group(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label("内容 (^{}, _{}, \\alpha 等可):");
-                                            if ui.small_button("? 記法").on_hover_text("記号・書式チートシート").clicked() {
-                                                self.show_markup_cheatsheet = !self.show_markup_cheatsheet;
-                                            }
-                                        });
+                                        ui.label("内容 (^{}, _{}, \\alpha 等可):");
                                         visual_changed |= ui.text_edit_singleline(&mut t.text).changed();
                                         ui.horizontal(|ui| {
                                             ui.label("サイズ(mm):");
@@ -1142,10 +1290,13 @@ impl eframe::App for SmaXApp {
                                     }
                                 }
                                 if ui.button("上書き保存").clicked() {
-                                    self.save_project_toml(false);
+                                    self.save_project_toml(false, ctx);
                                 }
                                 if ui.button("別名保存").clicked() {
-                                    self.save_project_toml(true);
+                                    self.save_project_toml(true, ctx);
+                                }
+                                if ui.button("新規リセット").clicked() {
+                                    self.request_reset(ctx);
                                 }
                             });
                             ui.separator();
@@ -1173,14 +1324,7 @@ impl eframe::App for SmaXApp {
                         }
                     }
 
-                    ui.add_space(10.0);
-                    ui.separator();
-                    for (idx, error) in &self.series_errors {
-                        if let Some(s) = self.spec.series.get(*idx) {
-                            ui.colored_label(ui.visuals().error_fg_color, format!("{} — {error}", s.name));
-                        }
-                    }
-                    ui.small(&self.status_message);
+                    ui.add_space(6.0);
                 });
 
                 if reload_needed {
@@ -1240,9 +1384,11 @@ impl eframe::App for SmaXApp {
                         if dx_mm.abs() > 1e-4 || dy_mm.abs() > 1e-4 {
                             match self.drag_target {
                                 DragTarget::Legend => {
+                                    let (m_left, _, m_top, _) = effective_margins_mm(&self.spec);
+                                    let scale = (self.spec.legend_font_size_mm / 3.2).max(0.4);
                                     let (lx, ly) = self.spec.legend_pos_mm.unwrap_or((
-                                        self.spec.margin_left_mm + 3.0,
-                                        self.spec.margin_top_mm + 3.0,
+                                        m_left + 3.0 * scale,
+                                        m_top + 3.0 * scale,
                                     ));
                                     self.spec.legend_pos_mm = Some((
                                         (lx + dx_mm).clamp(0.0, self.spec.width_mm - 5.0),
@@ -1356,11 +1502,12 @@ impl eframe::App for SmaXApp {
                                     let pos = mm_to_screen(t.x_mm, t.y_mm, resp.rect, &self.spec);
                                     let px_per_mm = resp.rect.height() / self.spec.height_mm.max(1.0) as f32;
                                     let [r, g, b] = parse_hex_rgb(&t.color_hex);
-                                    painter.text(
+                                    draw_rich_text_overlay(
+                                        &painter,
                                         pos,
-                                        egui::Align2::LEFT_BOTTOM,
-                                        expand_commands(&t.text),
-                                        egui::FontId::proportional((t.font_size_mm as f32 * px_per_mm).max(8.0)),
+                                        &t.text,
+                                        t.font_size_mm,
+                                        px_per_mm,
                                         egui::Color32::from_rgb(r, g, b),
                                     );
                                 }
@@ -1414,15 +1561,14 @@ impl eframe::App for SmaXApp {
             let mut copied: Option<&'static str> = None;
             egui::Window::new("記号・書式チートシート")
                 .open(&mut open)
-                .default_width(380.0)
-                .default_height(380.0)
+                .default_width(520.0)
+                .min_width(480.0)
                 .resizable(true)
                 .show(ctx, |ui| {
                     ui.small("各ボタンをクリックするとクリップボードにコピーされます（軸タイトル・凡例名・自由テキスト共通）。");
                     ui.separator();
 
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.strong("上付き・下付き・斜体");
+                    ui.strong("上付き・下付き・斜体");
                         egui::Grid::new("cheat_style_grid")
                             .num_columns(3)
                             .spacing([8.0, 4.0])
@@ -1521,18 +1667,43 @@ impl eframe::App for SmaXApp {
                                 ("Ψ", "\\Psi"),
                                 ("Ω", "\\Omega"),
                             ] {
-                                if ui.small_button(format!("{sym} {cmd}")).clicked() {
-                                    copied = Some(cmd);
-                                }
+                            if ui.small_button(format!("{sym} {cmd}")).clicked() {
+                                copied = Some(cmd);
                             }
-                        });
-
+                        }
                     });
                 });
             self.show_markup_cheatsheet = open;
             if let Some(snippet) = copied {
                 ctx.copy_text(snippet.to_string());
                 self.status_message = format!("コピーしました: {snippet}");
+            }
+        }
+
+        if self.confirm_reset {
+            let mut open = self.confirm_reset;
+            let mut do_reset = false;
+            let mut cancel = false;
+            egui::Window::new("新規リセット")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("現在のデータ・注釈・軸設定をクリアして新規で開始しますか？");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("リセットする").clicked() {
+                            do_reset = true;
+                        }
+                        if ui.button("キャンセル").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            self.confirm_reset = open && !cancel;
+            if do_reset {
+                self.reset_new_project(ctx);
             }
         }
 
@@ -1561,6 +1732,37 @@ fn mm_to_screen(x_mm: f64, y_mm: f64, rect: egui::Rect, spec: &ProjectSpec) -> e
     let u = (x_mm / spec.width_mm.max(1e-6)) as f32;
     let v = (y_mm / spec.height_mm.max(1e-6)) as f32;
     egui::pos2(rect.min.x + u * rect.width(), rect.min.y + v * rect.height())
+}
+
+/// テキスト注釈ドラッグ中のオーバーレイ描画: SVG 側と同じ上付き/下付き・記号展開を再現する。
+/// 斜体は egui 標準フォントにイタリック体がないため通常体で代用する。
+fn draw_rich_text_overlay(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    font_size_mm: f64,
+    px_per_mm: f32,
+    color: egui::Color32,
+) {
+    let base_px = (font_size_mm as f32 * px_per_mm).max(8.0);
+    let mut cursor_x = pos.x;
+    for span in rich_text_spans(text) {
+        let (size_px, dy) = if span.superscript {
+            (base_px * 0.70, -0.36 * base_px)
+        } else if span.subscript {
+            (base_px * 0.70, 0.22 * base_px)
+        } else {
+            (base_px, 0.0)
+        };
+        let rect = painter.text(
+            egui::pos2(cursor_x, pos.y + dy),
+            egui::Align2::LEFT_BOTTOM,
+            &span.text,
+            egui::FontId::proportional(size_px),
+            color,
+        );
+        cursor_x = rect.right();
+    }
 }
 
 fn pick_drag_target(x_mm: f64, y_mm: f64, spec: &ProjectSpec) -> DragTarget {
@@ -1632,7 +1834,6 @@ fn edit_axis_ui(
     target: impl Into<AxisTargetWrap>,
     (series, series_data): (&[SeriesSpec], &[Vec<DataPoint>]),
     show_visible_toggle: bool,
-    show_cheatsheet: &mut bool,
 ) -> bool {
     let target = target.into();
     let mut changed = false;
@@ -1646,11 +1847,17 @@ fn edit_axis_ui(
             changed = true;
         }
     });
+    let range_speed = ((axis.max - axis.min).abs() * 0.01).clamp(1e-9, 100.0);
     ui.horizontal(|ui| {
-        changed |= ui.add(egui::DragValue::new(&mut axis.min).speed(0.5)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut axis.min).speed(range_speed).max_decimals(8))
+            .changed();
         ui.label("〜");
-        changed |= ui.add(egui::DragValue::new(&mut axis.max).speed(0.5)).changed();
+        changed |= ui
+            .add(egui::DragValue::new(&mut axis.max).speed(range_speed).max_decimals(8))
+            .changed();
     });
+    let prev_scale = axis.scale;
     ui.horizontal(|ui| {
         ui.label("スケール:");
         egui::ComboBox::from_id_salt(format!("{id_prefix}_scale"))
@@ -1660,12 +1867,14 @@ fn edit_axis_ui(
                 changed |= ui.selectable_value(&mut axis.scale, AxisScale::Log10, AxisScale::Log10.label()).changed();
             });
     });
-    ui.horizontal(|ui| {
-        ui.label("軸タイトル:");
-        if ui.small_button("? 記号・書式").on_hover_text("特殊文字・斜体・上付/下付チートシート").clicked() {
-            *show_cheatsheet = !*show_cheatsheet;
+    if prev_scale != AxisScale::Log10 && axis.scale == AxisScale::Log10 && (axis.min <= 0.0 || axis.max <= 0.0) {
+        fit_axis_pair(axis, target, series, series_data);
+        if axis.min <= 0.0 || axis.max <= 0.0 {
+            axis.min = 0.1;
+            axis.max = 10.0;
         }
-    });
+    }
+    ui.label("軸タイトル:");
     changed |= ui.text_edit_singleline(&mut axis.title).changed();
     ui.horizontal(|ui| {
         ui.label("サイズ(mm):");
@@ -1694,19 +1903,43 @@ fn edit_axis_ui(
                 }
             });
     });
-    changed |= ui.checkbox(&mut axis.auto_ticks, "目盛り間隔を自動計算").changed();
-    if !axis.auto_ticks && axis.scale == AxisScale::Linear {
+    let step_speed = (axis.major_step.abs() * 0.05).clamp(1e-9, 100.0);
+    if axis.scale == AxisScale::Linear {
+        changed |= ui.checkbox(&mut axis.auto_ticks, "目盛り間隔を自動計算").changed();
+        if !axis.auto_ticks {
+            ui.horizontal(|ui| {
+                ui.label("主間隔:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut axis.major_step).speed(step_speed).range(1e-9..=1e12).max_decimals(8))
+                    .changed();
+                ui.label("分割:");
+                changed |= ui.add(egui::DragValue::new(&mut axis.minor_divisions).range(1..=10)).changed();
+            });
+        }
+    } else {
         ui.horizontal(|ui| {
-            ui.label("主間隔:");
-            changed |= ui.add(egui::DragValue::new(&mut axis.major_step).speed(0.1).range(1e-9..=1e12)).changed();
-            ui.label("分割:");
-            changed |= ui.add(egui::DragValue::new(&mut axis.minor_divisions).range(1..=10)).changed();
+            ui.label("対数目盛り:");
+            egui::ComboBox::from_id_salt(format!("{id_prefix}_log_mode"))
+                .selected_text(axis.log_tick_mode.label())
+                .show_ui(ui, |ui| {
+                    for mode in LogTickMode::ALL {
+                        changed |= ui
+                            .selectable_value(&mut axis.log_tick_mode, mode, mode.label())
+                            .changed();
+                    }
+                });
         });
-    } else if axis.scale == AxisScale::Log10 {
-        let mut show_minor = axis.minor_divisions > 0;
-        if ui.checkbox(&mut show_minor, "副目盛り (2〜9) を表示").changed() {
-            axis.minor_divisions = if show_minor { 9 } else { 0 };
-            changed = true;
+        if axis.log_tick_mode == LogTickMode::LinearStep {
+            ui.horizontal(|ui| {
+                ui.label("主間隔:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut axis.major_step).speed(step_speed).range(1e-9..=1e12).max_decimals(8))
+                    .changed();
+                ui.label("分割:");
+                changed |= ui.add(egui::DragValue::new(&mut axis.minor_divisions).range(1..=10)).changed();
+            });
+        } else {
+            changed |= ui.checkbox(&mut axis.log_show_minor, "副目盛り (2〜9) を表示").changed();
         }
     }
     ui.horizontal(|ui| {
@@ -1729,11 +1962,13 @@ fn edit_axis_ui(
             egui::ComboBox::from_id_salt(format!("{id_prefix}_fmt"))
                 .selected_text(match axis.label_format {
                     TickLabelFormat::Auto => "自動",
+                    TickLabelFormat::Plain => "通常数値",
                     TickLabelFormat::Fixed(_) => "桁数指定",
                     TickLabelFormat::Scientific => "指数 10^n",
                 })
                 .show_ui(ui, |ui| {
                     changed |= ui.selectable_value(&mut axis.label_format, TickLabelFormat::Auto, "自動").changed();
+                    changed |= ui.selectable_value(&mut axis.label_format, TickLabelFormat::Plain, "通常数値 (1, 5, 10...)").changed();
                     if ui
                         .selectable_label(matches!(axis.label_format, TickLabelFormat::Fixed(_)), "桁数指定 (整数/小数)")
                         .clicked()
@@ -1766,7 +2001,7 @@ fn edit_axis_ui(
                     changed |= ui.add(egui::DragValue::new(&mut axis.label_sci_decimals).range(0..=6)).changed();
                 });
             }
-            TickLabelFormat::Auto => {}
+            TickLabelFormat::Auto | TickLabelFormat::Plain => {}
         }
         ui.horizontal(|ui| {
             ui.label("シフト X:");
@@ -1781,10 +2016,11 @@ fn edit_axis_ui(
 fn hit_test_preview(pos: egui::Pos2, rect: egui::Rect, spec: &ProjectSpec) -> (f64, f64, InspectorTab) {
     let (x_mm, y_mm) = screen_to_mm(pos, rect, spec);
 
-    let plot_x = spec.margin_left_mm;
-    let plot_y = spec.margin_top_mm;
-    let plot_r = spec.width_mm - spec.margin_right_mm;
-    let plot_b = spec.height_mm - spec.margin_bottom_mm;
+    let (m_left, m_right, m_top, m_bottom) = effective_margins_mm(spec);
+    let plot_x = m_left;
+    let plot_y = m_top;
+    let plot_r = spec.width_mm - m_right;
+    let plot_b = spec.height_mm - m_bottom;
     let tol = 4.0;
 
     let tab = if x_mm >= plot_x - tol && x_mm <= plot_r + tol && y_mm >= plot_b - tol {
@@ -1804,10 +2040,11 @@ fn hit_test_preview(pos: egui::Pos2, rect: egui::Rect, spec: &ProjectSpec) -> (f
 }
 
 fn format_readout(x_mm: f64, y_mm: f64, spec: &ProjectSpec) -> String {
-    let plot_x = spec.margin_left_mm;
-    let plot_y = spec.margin_top_mm;
-    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
-    let plot_h = (spec.height_mm - spec.margin_top_mm - spec.margin_bottom_mm).max(1.0);
+    let (m_left, m_right, m_top, m_bottom) = effective_margins_mm(spec);
+    let plot_x = m_left;
+    let plot_y = m_top;
+    let plot_w = (spec.width_mm - m_left - m_right).max(1.0);
+    let plot_h = (spec.height_mm - m_top - m_bottom).max(1.0);
 
     let nx = (x_mm - plot_x) / plot_w;
     let ny = 1.0 - (y_mm - plot_y) / plot_h;
@@ -1825,7 +2062,7 @@ fn unmap_axis(norm: f64, axis: &AxisSpec) -> f64 {
         AxisScale::Linear => axis.min + norm * (axis.max - axis.min),
         AxisScale::Log10 => {
             let lmin = axis.min.max(1e-30).log10();
-            let lmax = axis.max.max(axis.min.max(1e-30) * 1.0001).log10();
+            let lmax = axis.max.max(1e-30).log10();
             10f64.powf(lmin + norm * (lmax - lmin))
         }
     }
@@ -1833,7 +2070,8 @@ fn unmap_axis(norm: f64, axis: &AxisSpec) -> f64 {
 
 fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     let h = hex.trim_start_matches('#');
-    if h.len() == 6 {
+    // 非ASCIIを含むとバイトスライスが文字境界で切れてパニックするため、ASCIIのみを受け付ける
+    if h.len() == 6 && h.is_ascii() {
         if let (Ok(r), Ok(g), Ok(b)) = (
             u8::from_str_radix(&h[0..2], 16),
             u8::from_str_radix(&h[2..4], 16),
@@ -1871,9 +2109,10 @@ fn setup_windows_japanese_font(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    let title = format!("SmaX v{}", env!("CARGO_PKG_VERSION"));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SmaX")
+            .with_title(&title)
             .with_inner_size([1160.0, 740.0]),
         ..Default::default()
     };
@@ -1929,5 +2168,39 @@ mod tests {
         fs::remove_file(csv).unwrap();
         fs::remove_file(project).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_hex_rgb_does_not_panic_on_non_ascii_input() {
+        // バイト長が6に一致する非ASCII入力でも文字境界パニックしない
+        assert_eq!(parse_hex_rgb("あ123"), [31, 90, 166]);
+        assert_eq!(parse_hex_rgb("#ああ"), [31, 90, 166]);
+        assert_eq!(parse_hex_rgb("無効"), [31, 90, 166]);
+        assert_eq!(parse_hex_rgb("#1f5aa6"), [0x1f, 0x5a, 0xa6]);
+        assert_eq!(parse_hex_rgb("1f5aa6"), [0x1f, 0x5a, 0xa6]);
+    }
+
+    #[test]
+    fn reset_new_project_restores_initial_state() {
+        let ctx = egui::Context::default();
+        let mut app = SmaXApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.project_path = Some(PathBuf::from("dummy.toml"));
+        app.spec.series.push(SeriesSpec::new_for_file(Path::new("a.csv"), 0));
+        app.spec.text_annotations.push(TextAnnotation::default());
+        app.spec.x_axis.title = "Custom X".to_string();
+        app.series_errors.push((0, "dummy error".to_string()));
+        app.initial_auto_scaled = true;
+
+        app.request_reset(&ctx);
+        assert!(app.confirm_reset);
+
+        app.reset_new_project(&ctx);
+        assert!(!app.confirm_reset);
+        assert!(app.project_path.is_none());
+        assert!(app.spec.series.is_empty());
+        assert!(app.spec.text_annotations.is_empty());
+        assert!(app.series_errors.is_empty());
+        assert!(!app.initial_auto_scaled);
+        assert!(app.dirty);
     }
 }

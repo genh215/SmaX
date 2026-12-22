@@ -15,8 +15,8 @@ use tiff::tags::ResolutionUnit;
 use crate::analysis::FitResult;
 use crate::model::{
     ArrowAnnotation, AxisKind, AxisScale, AxisSpec, DataPoint, ErrorDirection, LineConnect,
-    LineStyle, MarkerStyle, PlotKind, ProjectSpec, SeriesSpec, TickDirection, TickLabelFormat,
-    XAxisTarget, YAxisTarget,
+    LineStyle, LogTickMode, MarkerStyle, PlotKind, ProjectSpec, SeriesSpec, TickDirection,
+    TickLabelFormat, XAxisTarget, YAxisTarget,
 };
 
 /// 英字は Arial、日本語は BIZ UDPGothic に固定したフォントフォールバック列
@@ -35,9 +35,14 @@ pub fn map_axis_norm(val: f64, min: f64, max: f64, scale: AxisScale) -> Option<f
             if val <= 0.0 {
                 return None;
             }
-            let lmin = min.max(1e-30).log10();
-            let lmax = max.max(min.max(1e-30) * 1.0001).log10();
-            let span = (lmax - lmin).max(1e-12);
+            let pmin = min.max(1e-30);
+            let pmax = max.max(1e-30);
+            let lmin = pmin.log10();
+            let lmax = pmax.log10();
+            let span = lmax - lmin;
+            if span.abs() < 1e-12 {
+                return None;
+            }
             Some((val.log10() - lmin) / span)
         }
     }
@@ -59,18 +64,87 @@ pub fn estimate_rich_text_width_mm(input: &str, font_size_mm: f64) -> f64 {
     width.max(font_size_mm * 1.2)
 }
 
+fn axis_outward_pad_mm(axis: &AxisSpec) -> f64 {
+    match axis.tick_dir {
+        TickDirection::Outward => axis.major_len_mm,
+        TickDirection::Both => axis.major_len_mm * 0.5,
+        _ => 0.0,
+    }
+}
+
+fn max_tick_label_width_mm(axis: &AxisSpec) -> f64 {
+    if !axis.show_labels {
+        return 0.0;
+    }
+    generate_ticks(axis)
+        .into_iter()
+        .filter_map(|t| t.label)
+        .map(|lbl| estimate_rich_text_width_mm(&lbl, axis.label_font_size_mm))
+        .fold(0.0_f64, f64::max)
+}
+
+/// U軸・R軸の目盛り数値や軸タイトルが重なったり見切れたりしない実効余白 (left, right, top, bottom) を mm 単位で返す
+pub fn effective_margins_mm(spec: &ProjectSpec) -> (f64, f64, f64, f64) {
+    let left = spec.margin_left_mm;
+    let bottom = spec.margin_bottom_mm;
+
+    let eff_u = effective_u_axis(spec);
+    let min_top = if eff_u.visible {
+        let out_pad = axis_outward_pad_mm(&eff_u);
+        let has_labels = eff_u.show_labels;
+        let has_title = !eff_u.title.trim().is_empty();
+        let label_shift = (-eff_u.label_offset_y_mm).max(0.0);
+        match (has_labels, has_title) {
+            (true, true) => {
+                out_pad + 1.2 + eff_u.label_font_size_mm + label_shift + 3.0 + eff_u.title_font_size_mm + 1.6
+            }
+            (true, false) => out_pad + 1.2 + eff_u.label_font_size_mm + label_shift + 1.8,
+            (false, true) => out_pad + 2.4 + eff_u.title_font_size_mm + 1.6,
+            (false, false) => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let max_top = (spec.height_mm - bottom - 15.0).max(spec.margin_top_mm);
+    let top = spec.margin_top_mm.max(min_top).min(max_top);
+
+    let eff_r = effective_r_axis(spec);
+    let min_right = if eff_r.visible {
+        let out_pad = axis_outward_pad_mm(&eff_r);
+        let max_w = max_tick_label_width_mm(&eff_r);
+        let has_labels = eff_r.show_labels && max_w > 0.0;
+        let has_title = !eff_r.title.trim().is_empty();
+        let label_shift = eff_r.label_offset_x_mm.max(0.0);
+        match (has_labels, has_title) {
+            (true, true) => {
+                out_pad + 1.4 + max_w + label_shift + 3.0 + eff_r.title_font_size_mm + 1.6
+            }
+            (true, false) => out_pad + 1.4 + max_w + label_shift + 2.0,
+            (false, true) => out_pad + 2.4 + eff_r.title_font_size_mm + 1.6,
+            (false, false) => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let max_right = (spec.width_mm - left - 15.0).max(spec.margin_right_mm);
+    let right = spec.margin_right_mm.max(min_right).min(max_right);
+
+    (left, right, top, bottom)
+}
+
 /// 凡例ボックスの (x, y, width, height) をmm単位で返す（描画とドラッグ判定で共用）
 pub fn legend_rect_mm(spec: &ProjectSpec) -> Option<(f64, f64, f64, f64)> {
     let visible_series: Vec<_> = spec.series.iter().filter(|s| s.visible).collect();
     if !spec.show_legend || visible_series.is_empty() {
         return None;
     }
-    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
+    let (m_left, m_right, m_top, _) = effective_margins_mm(spec);
+    let plot_w = (spec.width_mm - m_left - m_right).max(1.0);
     let fs = spec.legend_font_size_mm;
     let scale = (fs / 3.2).max(0.4);
     let (lx, ly) = spec
         .legend_pos_mm
-        .unwrap_or((spec.margin_left_mm + 3.0 * scale, spec.margin_top_mm + 3.0 * scale));
+        .unwrap_or((m_left + 3.0 * scale, m_top + 3.0 * scale));
     let row_h = 4.8 * scale;
     let box_h = row_h * visible_series.len() as f64 + 2.4 * scale;
     let max_label_w = visible_series
@@ -135,28 +209,85 @@ fn generate_ticks(axis: &AxisSpec) -> Vec<TickMark> {
             }
         }
         AxisScale::Log10 => {
-            let smin = axis.min.max(1e-30);
-            let smax = axis.max.max(smin * 1.0001);
-            let k_min = smin.log10().floor() as i32;
-            let k_max = smax.log10().ceil() as i32;
-            for k in k_min..=k_max {
-                let base = 10f64.powi(k);
-                let max_m = if axis.minor_divisions > 0 { 9 } else { 1 };
-                for m in 1..=max_m {
-                    let v = m as f64 * base;
-                    if v < smin * (1.0 - 1e-9) || v > smax * (1.0 + 1e-9) {
-                        continue;
+            let pmin = axis.min.max(1e-30);
+            let pmax = axis.max.max(1e-30);
+            let smin = pmin.min(pmax);
+            let smax = pmin.max(pmax);
+            if smax <= smin * (1.0 + 1e-12) {
+                return ticks;
+            }
+            match axis.log_tick_mode {
+                LogTickMode::Decades | LogTickMode::OneFive | LogTickMode::OneTwoFive => {
+                    let k_min = smin.log10().floor() as i32;
+                    let k_max = smax.log10().ceil() as i32;
+                    let decades = (k_max - k_min).max(1);
+                    let decade_step = if decades > 12 { (decades / 8).max(1) } else { 1 };
+                    let show_minor = axis.log_show_minor && decades <= 12;
+                    let mut k = k_min;
+                    while k <= k_max {
+                        let base = 10f64.powi(k);
+                        for m in 1..=9 {
+                            let is_major = match axis.log_tick_mode {
+                                LogTickMode::Decades => m == 1,
+                                LogTickMode::OneFive => matches!(m, 1 | 5),
+                                LogTickMode::OneTwoFive => matches!(m, 1 | 2 | 5),
+                                LogTickMode::LinearStep => unreachable!(),
+                            };
+                            if !is_major && !show_minor {
+                                continue;
+                            }
+                            if decade_step > 1 && m > 1 {
+                                continue;
+                            }
+                            let v = m as f64 * base;
+                            if v < smin * (1.0 - 1e-9) || v > smax * (1.0 + 1e-9) {
+                                continue;
+                            }
+                            let label = if is_major && axis.show_labels {
+                                Some(format_log_decade_tick(v, k, axis))
+                            } else {
+                                None
+                            };
+                            ticks.push(TickMark {
+                                value: v,
+                                is_major,
+                                label,
+                            });
+                        }
+                        k += decade_step;
                     }
-                    let is_major = m == 1;
-                    ticks.push(TickMark {
-                        value: v,
-                        is_major,
-                        label: if is_major && axis.show_labels {
-                            Some(format!("10^{{{k}}}"))
-                        } else {
-                            None
-                        },
-                    });
+                }
+                LogTickMode::LinearStep => {
+                    let span = (smax - smin).abs();
+                    if span < 1e-15 {
+                        return ticks;
+                    }
+                    let major_step = axis.major_step.abs().max(span / 200.0);
+                    let div = axis.minor_divisions.clamp(1, 20);
+                    let minor_step = major_step / div as f64;
+                    let start_f = (smin / minor_step).ceil();
+                    let end_f = (smax / minor_step).floor();
+                    if !start_f.is_finite() || !end_f.is_finite() || (end_f - start_f) > 1000.0 {
+                        return ticks;
+                    }
+                    let start = (start_f as i64).max(1);
+                    let end = end_f as i64;
+                    for i in start..=end {
+                        let v = i as f64 * minor_step;
+                        if v <= 0.0 || v < smin * (1.0 - 1e-9) || v > smax * (1.0 + 1e-9) {
+                            continue;
+                        }
+                        let is_major = i.rem_euclid(div as i64) == 0;
+                        ticks.push(TickMark {
+                            value: v,
+                            is_major,
+                            label: if is_major && axis.show_labels {
+                                Some(format_tick_value(v, major_step, axis))
+                            } else {
+                                None
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -229,9 +360,65 @@ fn format_scientific_tick(v: f64, d: usize) -> String {
     format!("{mant:.d$}\\times 10^{{{exp}}}")
 }
 
+fn format_plain_tick(v: f64) -> String {
+    if v == 0.0 {
+        return "0".to_string();
+    }
+    let abs = v.abs();
+    if !(1e-6..1e9).contains(&abs) {
+        let exp = abs.log10().floor() as i32;
+        let mant = v / 10f64.powi(exp);
+        if (mant - 1.0).abs() < 1e-9 {
+            return format!("10^{{{exp}}}");
+        }
+        if (mant + 1.0).abs() < 1e-9 {
+            return format!("-10^{{{exp}}}");
+        }
+        let d = (0..=6)
+            .find(|&d| {
+                let scaled = mant * 10f64.powi(d);
+                (scaled - scaled.round()).abs() <= 1e-6 * scaled.abs().max(1.0)
+            })
+            .unwrap_or(2) as usize;
+        return format_scientific_tick(v, d);
+    }
+    let decimals = (0..=6)
+        .find(|&d| {
+            let scaled = v * 10f64.powi(d);
+            (scaled - scaled.round()).abs() <= 1e-6 * scaled.abs().max(1.0)
+        })
+        .unwrap_or(6) as usize;
+    let s = format!("{v:.decimals$}");
+    let trimmed = if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s.as_str()
+    };
+    if trimmed == "-0" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn format_log_decade_tick(v: f64, k: i32, axis: &AxisSpec) -> String {
+    match axis.label_format {
+        TickLabelFormat::Auto => match axis.log_tick_mode {
+            LogTickMode::Decades => format!("10^{{{k}}}"),
+            LogTickMode::OneFive | LogTickMode::OneTwoFive | LogTickMode::LinearStep => {
+                format_plain_tick(v)
+            }
+        },
+        TickLabelFormat::Plain => format_plain_tick(v),
+        TickLabelFormat::Fixed(d) => format_fixed_with_digits(v, axis.label_int_digits, d),
+        TickLabelFormat::Scientific => format_scientific_tick(v, axis.label_sci_decimals.min(6)),
+    }
+}
+
 fn format_tick_value(v: f64, step: f64, axis: &AxisSpec) -> String {
     match axis.label_format {
         TickLabelFormat::Auto => format_linear_tick(v, step),
+        TickLabelFormat::Plain => format_plain_tick(v),
         TickLabelFormat::Fixed(d) => format_fixed_with_digits(v, axis.label_int_digits, d),
         TickLabelFormat::Scientific => format_scientific_tick(v, axis.label_sci_decimals.min(6)),
     }
@@ -417,6 +604,25 @@ fn parse_rich_spans(input: &str) -> Vec<RichSpan> {
     spans
 }
 
+/// UIオーバーレイ描画用に、リッチテキストをspan（上付き/下付き区分）単位に分解した結果。
+/// 斜体 (\it{...}) 情報は egui 標準フォントにイタリック体がないため含めない（通常体で描く）。
+pub struct RichTextSpan {
+    pub text: String,
+    pub superscript: bool,
+    pub subscript: bool,
+}
+
+pub fn rich_text_spans(input: &str) -> Vec<RichTextSpan> {
+    parse_rich_spans(input)
+        .into_iter()
+        .map(|sp| RichTextSpan {
+            superscript: sp.script == ScriptKind::Super,
+            subscript: sp.script == ScriptKind::Sub,
+            text: sp.text,
+        })
+        .collect()
+}
+
 fn rich_text_to_tspans(input: &str, base_size_mm: f64) -> String {
     let spans = parse_rich_spans(input);
     let mut out = String::new();
@@ -490,10 +696,11 @@ pub fn render_svg_with_options(
     fit_results: &[Option<FitResult>],
     opts: RenderOptions,
 ) -> String {
-    let plot_x = spec.margin_left_mm;
-    let plot_y = spec.margin_top_mm;
-    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
-    let plot_h = (spec.height_mm - spec.margin_top_mm - spec.margin_bottom_mm).max(1.0);
+    let (m_left, m_right, m_top, m_bottom) = effective_margins_mm(spec);
+    let plot_x = m_left;
+    let plot_y = m_top;
+    let plot_w = (spec.width_mm - m_left - m_right).max(1.0);
+    let plot_h = (spec.height_mm - m_top - m_bottom).max(1.0);
 
     let eff_u = effective_u_axis(spec);
     let eff_r = effective_r_axis(spec);
@@ -551,7 +758,7 @@ pub fn render_svg_with_options(
             PlotKind::Bar => {
                 let base_val = match ay.scale {
                     AxisScale::Linear => s.bar.baseline_y,
-                    AxisScale::Log10 => ay.min.max(1e-30),
+                    AxisScale::Log10 => ay.min.min(ay.max).max(1e-30),
                 };
                 if let Some(ny_base) = map_axis_norm(base_val, ay.min, ay.max, ay.scale) {
                     let y_base_mm = plot_y + (1.0 - ny_base) * plot_h;
@@ -923,17 +1130,38 @@ fn draw_arrow_annotation(svg: &mut String, a: &ArrowAnnotation) {
 }
 
 fn axis_title_base_mm(spec: &ProjectSpec, axis: &AxisSpec, kind: AxisKind) -> (f64, f64) {
-    let plot_x = spec.margin_left_mm;
-    let plot_y = spec.margin_top_mm;
-    let plot_w = (spec.width_mm - spec.margin_left_mm - spec.margin_right_mm).max(1.0);
-    let plot_h = (spec.height_mm - spec.margin_top_mm - spec.margin_bottom_mm).max(1.0);
+    let (m_left, m_right, m_top, m_bottom) = effective_margins_mm(spec);
+    let plot_x = m_left;
+    let plot_y = m_top;
+    let plot_w = (spec.width_mm - m_left - m_right).max(1.0);
+    let plot_h = (spec.height_mm - m_top - m_bottom).max(1.0);
     let fs = axis.title_font_size_mm;
 
     match kind {
         AxisKind::X => (plot_x + plot_w * 0.5, spec.height_mm - (fs * 0.76).max(3.2)),
-        AxisKind::U => (plot_x + plot_w * 0.5, (fs + 1.0).max(5.2)),
         AxisKind::Y => ((fs + 1.0).max(5.2), plot_y + plot_h * 0.5),
-        AxisKind::R => (spec.width_mm - fs.max(4.2), plot_y + plot_h * 0.5),
+        AxisKind::U => {
+            let out_pad = axis_outward_pad_mm(axis);
+            let label_shift = (-axis.label_offset_y_mm).max(0.0);
+            let ty = if axis.show_labels {
+                (plot_y - out_pad - 1.2 - axis.label_font_size_mm - label_shift - 3.0).max(fs + 1.2)
+            } else {
+                (plot_y - out_pad - 2.4).max(fs + 1.2)
+            };
+            (plot_x + plot_w * 0.5, ty)
+        }
+        AxisKind::R => {
+            let out_pad = axis_outward_pad_mm(axis);
+            let max_w = max_tick_label_width_mm(axis);
+            let label_shift = axis.label_offset_x_mm.max(0.0);
+            let plot_r = plot_x + plot_w;
+            let tx = if axis.show_labels && max_w > 0.0 {
+                (plot_r + out_pad + 1.4 + max_w + label_shift + 3.0).min(spec.width_mm - fs - 1.0)
+            } else {
+                (plot_r + out_pad + 2.4).min(spec.width_mm - fs - 1.0)
+            };
+            (tx, plot_y + plot_h * 0.5)
+        }
     }
 }
 
@@ -1208,7 +1436,7 @@ fn write_y_error_bar(
     if matches!(eb.direction, ErrorDirection::Both | ErrorDirection::MinusOnly) {
         let lower_val = y_val - err;
         if axis.scale == AxisScale::Log10 && lower_val <= 0.0 {
-            y_bot_mm = plot_y + plot_h;
+            y_bot_mm = if axis.min <= axis.max { plot_y + plot_h } else { plot_y };
             draw_bot_cap = false;
         } else if let Some(yb) = to_y_mm(lower_val) {
             y_bot_mm = yb;
@@ -1516,5 +1744,122 @@ mod tests {
         let w_ascii = estimate_rich_text_width_mm("Sample", 3.2);
         let w_jp = estimate_rich_text_width_mm("サンプル表示", 3.2);
         assert!(w_jp > w_ascii);
+    }
+
+    #[test]
+    fn rich_text_spans_split_superscript_subscript_and_italic() {
+        let spans = rich_text_spans("cm^2");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text, "cm");
+        assert!(!spans[0].superscript && !spans[0].subscript);
+        assert_eq!(spans[1].text, "2");
+        assert!(spans[1].superscript && !spans[1].subscript);
+
+        let spans = rich_text_spans("T_{max}");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[1].text, "max");
+        assert!(spans[1].subscript && !spans[1].superscript);
+
+        // 斜体 + ギリシャ文字: \it{\lambda} → 1span の "λ"（斜体情報は保持しない）
+        let spans = rich_text_spans(r"\it{\lambda}");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].text, "λ");
+
+        // 記号コマンドは展開される
+        let spans = rich_text_spans(r"10^{-3} \pm 2");
+        assert_eq!(spans[1].text, "-3");
+        assert!(spans[2].text.contains('±'));
+    }
+
+    #[test]
+    fn log_axis_supports_plain_numbers_1_5_and_linear_step() {
+        let labels = |axis: &AxisSpec| {
+            generate_ticks(axis)
+                .into_iter()
+                .filter_map(|t| t.label)
+                .collect::<Vec<_>>()
+        };
+
+        let mut axis = AxisSpec::default_x();
+        axis.scale = AxisScale::Log10;
+        axis.min = 1.0;
+        axis.max = 100.0;
+
+        // 既定: 10^n ごと + 自動 → 10^0, 10^1, 10^2
+        assert_eq!(labels(&axis), ["10^{0}", "10^{1}", "10^{2}"]);
+
+        // 10^n ごと + 通常数値 → 1, 10, 100
+        axis.label_format = TickLabelFormat::Plain;
+        assert_eq!(labels(&axis), ["1", "10", "100"]);
+
+        // 1・5 刻み + 自動 → 1, 5, 10, 50, 100
+        axis.label_format = TickLabelFormat::Auto;
+        axis.log_tick_mode = LogTickMode::OneFive;
+        assert_eq!(labels(&axis), ["1", "5", "10", "50", "100"]);
+
+        // 1・2・5 刻み（小数範囲含む）
+        axis.min = 0.1;
+        axis.max = 2.0;
+        axis.log_tick_mode = LogTickMode::OneTwoFive;
+        assert_eq!(labels(&axis), ["0.1", "0.2", "0.5", "1", "2"]);
+
+        // 等間隔刻み（例: 5刻み → 5, 10, 15, 20, 25）
+        axis.min = 1.0;
+        axis.max = 25.0;
+        axis.log_tick_mode = LogTickMode::LinearStep;
+        axis.major_step = 5.0;
+        axis.minor_divisions = 1;
+        axis.label_format = TickLabelFormat::Auto;
+        assert_eq!(labels(&axis), ["5", "10", "15", "20", "25"]);
+
+        // 等間隔刻み + 桁数指定（小数1桁）
+        axis.label_format = TickLabelFormat::Fixed(1);
+        assert_eq!(labels(&axis), ["5.0", "10.0", "15.0", "20.0", "25.0"]);
+
+        // 逆順の対数軸（100 -> 1）
+        let mut rev = AxisSpec::default_x();
+        rev.scale = AxisScale::Log10;
+        rev.min = 100.0;
+        rev.max = 1.0;
+        assert_eq!(map_axis_norm(100.0, rev.min, rev.max, rev.scale), Some(0.0));
+        assert_eq!(map_axis_norm(10.0, rev.min, rev.max, rev.scale), Some(0.5));
+        assert_eq!(map_axis_norm(1.0, rev.min, rev.max, rev.scale), Some(1.0));
+        assert_eq!(labels(&rev), ["10^{0}", "10^{1}", "10^{2}"]);
+    }
+
+    #[test]
+    fn u_and_r_axis_titles_do_not_overlap_tick_labels() {
+        let mut spec = ProjectSpec {
+            sync_u_with_x: false,
+            sync_r_with_y: false,
+            ..Default::default()
+        };
+        spec.u_axis.visible = true;
+        spec.u_axis.show_labels = true;
+        spec.u_axis.title = "Energy (eV)".to_string();
+
+        spec.r_axis.visible = true;
+        spec.r_axis.show_labels = true;
+        spec.r_axis.title = "Transmittance (%)".to_string();
+
+        let (m_left, m_right, m_top, _) = effective_margins_mm(&spec);
+        assert!(m_top > 14.0, "expected expanded top margin, got {m_top}");
+        assert!(m_right > 16.0, "expected expanded right margin, got {m_right}");
+
+        // U軸: タイトル下端が目盛り数値の上端より上（小さいy）にあり、キャンバス内に収まる
+        let u_out_pad = axis_outward_pad_mm(&spec.u_axis);
+        let u_tick_top = m_top - u_out_pad - 1.2 - spec.u_axis.label_font_size_mm;
+        let (_, u_title_y) = axis_title_base_mm(&spec, &spec.u_axis, AxisKind::U);
+        assert!(u_title_y > spec.u_axis.title_font_size_mm);
+        assert!(u_title_y + 1.0 < u_tick_top, "u_title_y={u_title_y}, u_tick_top={u_tick_top}");
+
+        // R軸: タイトル基線が最大目盛り数値の右端より右にあり、タイトル上端がキャンバス内に収まる
+        let r_out_pad = axis_outward_pad_mm(&spec.r_axis);
+        let plot_r = spec.width_mm - m_right;
+        let r_tick_right = plot_r + r_out_pad + 1.4 + max_tick_label_width_mm(&spec.r_axis);
+        let (r_title_x, _) = axis_title_base_mm(&spec, &spec.r_axis, AxisKind::R);
+        assert!(r_title_x > r_tick_right + 1.5, "r_title_x={r_title_x}, r_tick_right={r_tick_right}");
+        assert!(r_title_x + spec.r_axis.title_font_size_mm < spec.width_mm);
+        assert!(m_left + m_right < spec.width_mm - 20.0);
     }
 }
