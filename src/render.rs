@@ -5,8 +5,11 @@ use std::io::BufWriter;
 use std::path::Path;
 use std::sync::Arc;
 
-use resvg::tiny_skia::{Color, Pixmap, Transform};
-use resvg::usvg::{fontdb, Options, Tree};
+use resvg::tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapMut, Transform};
+use resvg::usvg::{
+    fontdb, FallbackSelectionFn, FontResolver, FontStyle, Group, Node, Options,
+    Paint as UsvgPaint, Path as UsvgPath, Text as UsvgText, Tree,
+};
 use tiff::encoder::colortype::RGB8;
 use tiff::encoder::compression::Lzw;
 use tiff::encoder::{Rational, TiffEncoder};
@@ -21,6 +24,70 @@ use crate::model::{
 
 /// 英字は Arial、日本語は BIZ UDPGothic に固定したフォントフォールバック列
 const GRAPH_FONT_FAMILY: &str = "Arial, 'BIZ UDPGothic', sans-serif";
+/// 英数字・ASCII記号・ギリシャ文字など Arial 側で描画するフォント指定
+const LATIN_FONT_FAMILY: &str = "Arial, sans-serif";
+/// 日本語・全角記号・Arial非収録記号を BIZ UDPGothic 側で描画するフォント指定
+const JP_FONT_FAMILY: &str = "'BIZ UDPGothic', 'Meiryo', 'Yu Gothic', sans-serif";
+
+/// Windows 標準の Arial（Regular / Italic）で確実に描画できる文字かどうかを判定する。
+/// 日本語（仮名・漢字・全角記号）や Arial 非収録記号（∇, ∝, ℃ など）は false を返し、
+/// BIZ UDPGothic 側の <tspan> へ振り分ける。
+fn is_arial_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0020}'..='\u{007E}'
+            | '\u{00A0}'..='\u{00FF}'
+            | '\u{0391}'..='\u{03A1}'
+            | '\u{03A3}'..='\u{03A9}'
+            | '\u{03B1}'..='\u{03C9}'
+            | '–'
+            | '—'
+            | '‘'
+            | '’'
+            | '“'
+            | '”'
+            | '•'
+            | '…'
+            | '‰'
+            | '′'
+            | '″'
+            | '←'
+            | '↑'
+            | '→'
+            | '↓'
+            | '↔'
+            | '↕'
+            | '∂'
+            | '∆'
+            | '∏'
+            | '∑'
+            | '−'
+            | '√'
+            | '∞'
+            | '∫'
+            | '≈'
+            | '≠'
+            | '≤'
+            | '≥'
+    )
+}
+
+fn split_font_runs(text: &str) -> Vec<(bool, String)> {
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    for ch in text.chars() {
+        let arial = is_arial_char(ch);
+        if let Some((last_arial, last_buf)) = runs.last_mut() {
+            if *last_arial == arial {
+                last_buf.push(ch);
+                continue;
+            }
+        }
+        let mut s = String::new();
+        s.push(ch);
+        runs.push((arial, s));
+    }
+    runs
+}
 
 pub fn map_axis_norm(val: f64, min: f64, max: f64, scale: AxisScale) -> Option<f64> {
     match scale {
@@ -637,15 +704,18 @@ fn rich_text_to_tspans(input: &str, base_size_mm: f64) -> String {
         let dy = target_offset - prev_offset_mm;
         prev_offset_mm = target_offset;
 
-        out.push_str("<tspan");
-        if dy.abs() > 1e-4 {
-            write!(out, r#" dy="{dy:.3}""#).unwrap();
+        for (run_idx, (arial, run_text)) in split_font_runs(&sp.text).into_iter().enumerate() {
+            out.push_str("<tspan");
+            if run_idx == 0 && dy.abs() > 1e-4 {
+                write!(out, r#" dy="{dy:.3}""#).unwrap();
+            }
+            let family = if arial { LATIN_FONT_FAMILY } else { JP_FONT_FAMILY };
+            write!(out, r#" font-family="{family}" font-size="{size_mm:.3}""#).unwrap();
+            if sp.italic {
+                out.push_str(r#" font-style="italic""#);
+            }
+            write!(out, ">{}</tspan>", escape_xml(&run_text)).unwrap();
         }
-        write!(out, r#" font-size="{size_mm:.3}""#).unwrap();
-        if sp.italic {
-            out.push_str(r#" font-style="italic""#);
-        }
-        write!(out, ">{}</tspan>", escape_xml(&sp.text)).unwrap();
     }
     out
 }
@@ -1066,63 +1136,62 @@ pub fn render_legend_only_svg(spec: &ProjectSpec) -> Option<(String, f64, f64, f
     Some((svg, pad_l, pad_t, svg_w, svg_h))
 }
 
-fn draw_arrow_annotation(svg: &mut String, a: &ArrowAnnotation) {
+#[derive(Default)]
+pub(crate) struct ArrowGeometry {
+    pub shaft: Option<[(f64, f64); 2]>,
+    pub heads: [Option<[(f64, f64); 3]>; 2],
+}
+
+/// SVG とドラッグ中のプレビューで同じ寸法の矢尻を使う。
+pub(crate) fn arrow_geometry_mm(a: &ArrowAnnotation) -> ArrowGeometry {
     let dx = a.x2_mm - a.x1_mm;
     let dy = a.y2_mm - a.y1_mm;
-    let len = (dx * dx + dy * dy).sqrt();
+    let len = dx.hypot(dy);
     if len < 1e-4 {
-        return;
+        return ArrowGeometry::default();
     }
-    let ux = dx / len;
-    let uy = dy / len;
-    let px = -uy;
-    let py = ux;
+    let (ux, uy) = (dx / len, dy / len);
+    let head = a.head_len_mm;
+    let triangle = |x: f64, y: f64, direction: f64| {
+        let hx = direction * ux * head;
+        let hy = direction * uy * head;
+        let (bx, by) = (x - hx, y - hy);
+        let (px, py) = (-hy * 0.38, hx * 0.38);
+        [(x, y), (bx + px, by + py), (bx - px, by - py)]
+    };
 
-    let head = a.head_len_mm.min(len * 0.45);
-    let half_w = head * 0.38;
+    // 矢尻の寸法は固定し、矢尻だけで全長を覆うときは線を引かない。
+    let start = if a.head_at_start { head } else { 0.0 };
+    let end = if a.head_at_end { head } else { 0.0 };
+    ArrowGeometry {
+        shaft: (len > start + end).then(|| {
+            [
+                (a.x1_mm + ux * start * 0.7, a.y1_mm + uy * start * 0.7),
+                (a.x2_mm - ux * end * 0.7, a.y2_mm - uy * end * 0.7),
+            ]
+        }),
+        heads: [
+            a.head_at_end.then(|| triangle(a.x2_mm, a.y2_mm, 1.0)),
+            a.head_at_start.then(|| triangle(a.x1_mm, a.y1_mm, -1.0)),
+        ],
+    }
+}
 
-    // 矢尻の根元まで線を引くことで、太い線でも先端が丸くはみ出さない
-    let sx = if a.head_at_start { a.x1_mm + ux * head * 0.7 } else { a.x1_mm };
-    let sy = if a.head_at_start { a.y1_mm + uy * head * 0.7 } else { a.y1_mm };
-    let ex = if a.head_at_end { a.x2_mm - ux * head * 0.7 } else { a.x2_mm };
-    let ey = if a.head_at_end { a.y2_mm - uy * head * 0.7 } else { a.y2_mm };
-
-    writeln!(
-        svg,
-        r#"  <line x1="{sx:.3}" y1="{sy:.3}" x2="{ex:.3}" y2="{ey:.3}" stroke="{col}" stroke-width="{w:.3}" stroke-linecap="round"/>"#,
-        col = a.color_hex,
-        w = a.width_mm
-    )
-    .unwrap();
-
-    if a.head_at_end {
-        let bx = a.x2_mm - ux * head;
-        let by = a.y2_mm - uy * head;
+fn draw_arrow_annotation(svg: &mut String, a: &ArrowAnnotation) {
+    let arrow = arrow_geometry_mm(a);
+    if let Some([(sx, sy), (ex, ey)]) = arrow.shaft {
         writeln!(
             svg,
-            r#"  <polygon points="{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}" fill="{col}"/>"#,
-            a.x2_mm,
-            a.y2_mm,
-            bx + px * half_w,
-            by + py * half_w,
-            bx - px * half_w,
-            by - py * half_w,
-            col = a.color_hex
+            r#"  <line x1="{sx:.3}" y1="{sy:.3}" x2="{ex:.3}" y2="{ey:.3}" stroke="{col}" stroke-width="{w:.3}" stroke-linecap="round"/>"#,
+            col = a.color_hex,
+            w = a.width_mm
         )
         .unwrap();
     }
-    if a.head_at_start {
-        let bx = a.x1_mm + ux * head;
-        let by = a.y1_mm + uy * head;
+    for [(x, y), (x1, y1), (x2, y2)] in arrow.heads.into_iter().flatten() {
         writeln!(
             svg,
-            r#"  <polygon points="{:.3},{:.3} {:.3},{:.3} {:.3},{:.3}" fill="{col}"/>"#,
-            a.x1_mm,
-            a.y1_mm,
-            bx + px * half_w,
-            by + py * half_w,
-            bx - px * half_w,
-            by - py * half_w,
+            r#"  <polygon points="{x:.3},{y:.3} {x1:.3},{y1:.3} {x2:.3},{y2:.3}" fill="{col}"/>"#,
             col = a.color_hex
         )
         .unwrap();
@@ -1548,24 +1617,251 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn build_usvg_options(dpi: f32, fontdb: Arc<fontdb::Database>) -> Options<'static> {
+    let default_fallback = FontResolver::default_fallback_selector();
+    let select_fallback: FallbackSelectionFn<'static> = Box::new(move |c, exclude_fonts, db| {
+        // usvg は <text> チャンク全体を各 <tspan> のフォントでシェイプするため、
+        // Arial の <tspan> を処理する際に日本語などの別 <tspan> 文字で日本語フォントへ
+        // フォールバックすると、全文字一致 (all_matched) により英字まで日本語フォントで
+        // 上書きされてしまう。Arial がベースかつ非 Arial 文字のときはフォールバックを抑止し、
+        // 日本語 <tspan> 側のシェイプ結果に任せる。
+        if let Some(&base_id) = exclude_fonts.first() {
+            if let Some(base_face) = db.face(base_id) {
+                let is_arial_base = base_face
+                    .families
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("Arial"));
+                if is_arial_base && !is_arial_char(c) {
+                    return None;
+                }
+            }
+        }
+        default_fallback(c, exclude_fonts, db)
+    });
+
+    Options {
+        dpi,
+        font_family: "Arial".to_string(),
+        font_resolver: FontResolver {
+            select_font: FontResolver::default_font_selector(),
+            select_fallback,
+        },
+        fontdb,
+        ..Default::default()
+    }
+}
+
+/// Italic フェイスを持たない日本語フォント向けの合成斜体（オブリーク）傾き係数（約 13°）
+const FAUX_ITALIC_SKEW_X: f32 = -0.23;
+
+fn collect_span_faux_italic_baselines(text: &UsvgText, db: &fontdb::Database) -> Vec<Option<f32>> {
+    // chunks の各 TextSpan を順に並べる
+    let mut chunk_spans: Vec<(&str, &resvg::usvg::TextSpan)> = Vec::new();
+    for chunk in text.chunks() {
+        let full = chunk.text();
+        for ts in chunk.spans() {
+            if let Some(slice) = full.get(ts.start()..ts.end()) {
+                chunk_spans.push((slice, ts));
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut cursor = 0usize;
+
+    for layout_span in text.layouted() {
+        let span_text: String = layout_span
+            .positioned_glyphs
+            .iter()
+            .map(|g| g.text.as_str())
+            .collect();
+
+        let matched_ts = if let Some(rel) = chunk_spans[cursor..]
+            .iter()
+            .position(|(slice, _)| *slice == span_text)
+        {
+            let idx = cursor + rel;
+            cursor = idx + 1;
+            Some(chunk_spans[idx].1)
+        } else {
+            None
+        };
+
+        // usvg::flatten は非空白グリフを持つ span ごとに 1 つの Node::Path を生成する
+        let has_visible_glyph = layout_span
+            .positioned_glyphs
+            .iter()
+            .any(|g| g.text.chars().any(|c| !c.is_whitespace()));
+        if !has_visible_glyph {
+            continue;
+        }
+
+        let needs_faux_italic = matched_ts.is_some_and(|ts| {
+            matches!(ts.font().style(), FontStyle::Italic | FontStyle::Oblique)
+                && layout_span.positioned_glyphs.iter().any(|g| {
+                    db.face(g.font)
+                        .is_some_and(|face| face.style == fontdb::Style::Normal)
+                })
+        });
+
+        let baseline_y = if needs_faux_italic {
+            layout_span.positioned_glyphs.first().map(|g| g.transform().ty)
+        } else {
+            None
+        };
+        result.push(baseline_y);
+    }
+
+    result
+}
+
+fn text_needs_faux_italic(text: &UsvgText, db: &fontdb::Database) -> bool {
+    collect_span_faux_italic_baselines(text, db)
+        .into_iter()
+        .any(|b| b.is_some())
+}
+
+fn group_needs_faux_italic(group: &Group, db: &fontdb::Database) -> bool {
+    group.children().iter().any(|n| node_needs_faux_italic(n, db))
+}
+
+fn node_needs_faux_italic(node: &Node, db: &fontdb::Database) -> bool {
+    match node {
+        Node::Group(g) => group_needs_faux_italic(g, db),
+        Node::Text(t) => text_needs_faux_italic(t, db),
+        _ => false,
+    }
+}
+
+fn fill_usvg_path(path: &UsvgPath, transform: Transform, pixmap: &mut PixmapMut) {
+    if !path.is_visible() {
+        return;
+    }
+    let Some(fill) = path.fill() else {
+        return;
+    };
+    let UsvgPaint::Color(c) = fill.paint() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    let alpha = (fill.opacity().get() * 255.0).round().clamp(0.0, 255.0) as u8;
+    paint.set_color_rgba8(c.red, c.green, c.blue, alpha);
+    paint.anti_alias = true;
+    let rule = match fill.rule() {
+        resvg::usvg::FillRule::NonZero => FillRule::Winding,
+        resvg::usvg::FillRule::EvenOdd => FillRule::EvenOdd,
+    };
+    pixmap.fill_path(path.data(), &paint, rule, transform, None);
+}
+
+fn render_faux_italic_spans_in_text(
+    text: &UsvgText,
+    parent_ts: Transform,
+    pixmap: &mut PixmapMut,
+    db: &fontdb::Database,
+) {
+    let text_ts = parent_ts.pre_concat(text.flattened().transform());
+    let baselines = collect_span_faux_italic_baselines(text, db);
+    let children = text.flattened().children();
+
+    if baselines.len() != children.len() {
+        return;
+    }
+
+    for (child, skew_y) in children.iter().zip(baselines) {
+        let Some(y0) = skew_y else {
+            continue;
+        };
+        if let Node::Path(p) = child {
+            let ts = text_ts
+                .pre_concat(Transform::from_translate(0.0, y0))
+                .pre_concat(Transform::from_skew(FAUX_ITALIC_SKEW_X, 0.0))
+                .pre_concat(Transform::from_translate(0.0, -y0));
+            fill_usvg_path(p, ts, pixmap);
+        }
+    }
+}
+
+fn render_faux_italic_overlays(
+    group: &Group,
+    parent_ts: Transform,
+    pixmap: &mut PixmapMut,
+    db: &fontdb::Database,
+) {
+    let cur_ts = parent_ts.pre_concat(group.transform());
+    for child in group.children() {
+        match child {
+            Node::Group(g) if group_needs_faux_italic(g, db) => {
+                render_faux_italic_overlays(g, cur_ts, pixmap, db);
+            }
+            Node::Text(t) if text_needs_faux_italic(t, db) => {
+                render_faux_italic_spans_in_text(t, cur_ts, pixmap, db);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 合成斜体で上描きする日本語イタリック <tspan> のみをベース描画側で透明化する。
+/// fill-opacity="0" はレイアウト（文字幅・センタリング・カーニング）を一切変えない。
+fn hide_jp_italic_tspans(svg_str: &str) -> String {
+    let mut out = String::with_capacity(svg_str.len() + 128);
+    let mut rest = svg_str;
+    while let Some(pos) = rest.find("<tspan") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(gt) = after.find('>') {
+            let tag = &after[..gt];
+            out.push_str(tag);
+            if tag.contains(JP_FONT_FAMILY) && tag.contains(r#"font-style="italic""#) {
+                out.push_str(r#" fill-opacity="0""#);
+            }
+            out.push('>');
+            rest = &after[gt + 1..];
+        } else {
+            out.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn render_tree_with_faux_italic(
+    svg_str: &str,
+    dpi: f32,
+    fontdb: Arc<fontdb::Database>,
+    tree: &Tree,
+    pixmap: &mut PixmapMut,
+) -> Result<(), Box<dyn Error>> {
+    let db = tree.fontdb();
+    if !group_needs_faux_italic(tree.root(), db) {
+        resvg::render(tree, Transform::identity(), pixmap);
+        return Ok(());
+    }
+
+    let hidden_svg = hide_jp_italic_tspans(svg_str);
+    let opt = build_usvg_options(dpi, fontdb);
+    let base_tree = Tree::from_str(&hidden_svg, &opt)?;
+    resvg::render(&base_tree, Transform::identity(), pixmap);
+    render_faux_italic_overlays(tree.root(), Transform::identity(), pixmap, db);
+    Ok(())
+}
+
 pub fn rasterize_svg_rgba8_premultiplied(
     svg_str: &str,
     dpi: f32,
     fontdb: Arc<fontdb::Database>,
 ) -> Result<(u32, u32, Vec<u8>), Box<dyn Error>> {
-    let opt = Options {
-        dpi,
-        font_family: "Arial".to_string(),
-        fontdb,
-        ..Default::default()
-    };
+    let opt = build_usvg_options(dpi, Arc::clone(&fontdb));
 
     let tree = Tree::from_str(svg_str, &opt)?;
     let size = tree.size().to_int_size();
     let (width, height) = (size.width(), size.height());
 
     let mut pixmap = Pixmap::new(width, height).ok_or("Pixmapの作成に失敗しました")?;
-    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    render_tree_with_faux_italic(svg_str, dpi, fontdb, &tree, &mut pixmap.as_mut())?;
     Ok((width, height, pixmap.take()))
 }
 
@@ -1574,12 +1870,7 @@ pub fn rasterize_svg_rgb8(
     dpi: f32,
     fontdb: Arc<fontdb::Database>,
 ) -> Result<(u32, u32, Vec<u8>), Box<dyn Error>> {
-    let opt = Options {
-        dpi,
-        font_family: "Arial".to_string(),
-        fontdb,
-        ..Default::default()
-    };
+    let opt = build_usvg_options(dpi, Arc::clone(&fontdb));
 
     let tree = Tree::from_str(svg_str, &opt)?;
     let size = tree.size().to_int_size();
@@ -1587,7 +1878,7 @@ pub fn rasterize_svg_rgb8(
 
     let mut pixmap = Pixmap::new(width, height).ok_or("Pixmapの作成に失敗しました")?;
     pixmap.fill(Color::WHITE);
-    resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+    render_tree_with_faux_italic(svg_str, dpi, fontdb, &tree, &mut pixmap.as_mut())?;
 
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     for rgba in pixmap.data().as_chunks::<4>().0 {
@@ -1641,6 +1932,42 @@ pub fn save_tiff_lzw_with_dpi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_arrows_keep_their_configured_head_size() {
+        let mut arrow = ArrowAnnotation {
+            x1_mm: 0.0,
+            y1_mm: 5.0,
+            x2_mm: 3.0,
+            y2_mm: 5.0,
+            head_len_mm: 2.0,
+            ..Default::default()
+        };
+        let svg = |a: &ArrowAnnotation| {
+            let mut out = String::new();
+            draw_arrow_annotation(&mut out, a);
+            out
+        };
+        let end = "3.000,5.000 1.000,5.760 1.000,4.240";
+        let single = svg(&arrow);
+        assert!(single.contains(end) && single.contains("<line "));
+
+        arrow.head_at_start = true;
+        let double = svg(&arrow);
+        assert!(double.contains(end));
+        assert!(double.contains("0.000,5.000 2.000,4.240 2.000,5.760"));
+        assert!(!double.contains("<line "));
+
+        arrow.head_at_start = false;
+        arrow.x1_mm = 2.5;
+        let short = svg(&arrow);
+        assert!(short.contains(end) && !short.contains("<line "));
+        arrow.head_at_end = false;
+        assert!(svg(&arrow).contains("<line "));
+        arrow.x1_mm = arrow.x2_mm;
+        arrow.head_at_end = true;
+        assert!(svg(&arrow).is_empty());
+    }
 
     #[test]
     fn log_fit_does_not_bridge_nonpositive_values() {
@@ -1861,5 +2188,106 @@ mod tests {
         assert!(r_title_x > r_tick_right + 1.5, "r_title_x={r_title_x}, r_tick_right={r_tick_right}");
         assert!(r_title_x + spec.r_axis.title_font_size_mm < spec.width_mm);
         assert!(m_left + m_right < spec.width_mm - 20.0);
+    }
+
+    #[test]
+    fn mixed_jp_and_latin_text_splits_font_families_and_renders_latin_with_arial() {
+        let tspans = rich_text_to_tspans(r"温度 \it{T} (K) / 10^{-3} ℃", 4.0);
+        assert!(tspans.contains(&format!(r#"font-family="{JP_FONT_FAMILY}""#)));
+        assert!(tspans.contains(&format!(r#"font-family="{LATIN_FONT_FAMILY}""#)));
+        assert!(tspans.contains(">温度</tspan>"));
+        assert!(tspans.contains("> (K) / 10</tspan>"));
+        assert!(tspans.contains(r#"font-style="italic">T</tspan>"#));
+        assert!(tspans.contains(">℃</tspan>"));
+
+        // 同一上付きスパン内に日本語と英字が混在しても dy は先頭ランのみに付く
+        let sup_mixed = rich_text_to_tspans("値^{熱A}", 4.0);
+        assert_eq!(sup_mixed.matches(" dy=").count(), 1);
+
+        // Windows に Arial と BIZ UDPGothic の両方がある場合、混在文字列の英字が
+        // BIZ UDPGothic 統一ではなく Arial でレンダリングされることをピクセル差分で検証
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let has_arial = db
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("Arial")],
+                ..Default::default()
+            })
+            .is_some();
+        let has_biz = db
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("BIZ UDPGothic")],
+                ..Default::default()
+            })
+            .is_some();
+        if has_arial && has_biz {
+            let db = Arc::new(db);
+            let mixed_svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="14mm" viewBox="0 0 80 14"><text x="2" y="10" font-family="{GRAPH_FONT_FAMILY}" font-size="6" fill="#000000">{}</text></svg>"##,
+                rich_text_to_tspans("温度 AgRt123 (K)", 6.0)
+            );
+            let all_biz_svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="14mm" viewBox="0 0 80 14"><text x="2" y="10" font-family="{JP_FONT_FAMILY}" font-size="6" fill="#000000">温度 AgRt123 (K)</text></svg>"##
+            );
+            let (w1, h1, rgb_mixed) = rasterize_svg_rgb8(&mixed_svg, 150.0, Arc::clone(&db)).unwrap();
+            let (w2, h2, rgb_biz) = rasterize_svg_rgb8(&all_biz_svg, 150.0, Arc::clone(&db)).unwrap();
+            assert_eq!((w1, h1), (w2, h2));
+            assert_ne!(
+                rgb_mixed, rgb_biz,
+                "mixed text should render Latin characters in Arial rather than falling back entirely to BIZ UDPGothic"
+            );
+        }
+    }
+
+    #[test]
+    fn japanese_italic_renders_with_faux_oblique_transform() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let has_biz = db
+            .query(&fontdb::Query {
+                families: &[fontdb::Family::Name("BIZ UDPGothic")],
+                ..Default::default()
+            })
+            .is_some();
+        if !has_biz {
+            return;
+        }
+        let db = Arc::new(db);
+
+        let upright_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="14mm" viewBox="0 0 80 14"><text x="4" y="10" font-family="{GRAPH_FONT_FAMILY}" font-size="6" fill="#000000">{}</text></svg>"##,
+            rich_text_to_tspans("温度サンプル", 6.0)
+        );
+        let italic_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="80mm" height="14mm" viewBox="0 0 80 14"><text x="4" y="10" font-family="{GRAPH_FONT_FAMILY}" font-size="6" fill="#000000">{}</text></svg>"##,
+            rich_text_to_tspans(r"\it{温度サンプル}", 6.0)
+        );
+        let (_, _, rgb_up) = rasterize_svg_rgb8(&upright_svg, 150.0, Arc::clone(&db)).unwrap();
+        let (_, _, rgb_it) = rasterize_svg_rgb8(&italic_svg, 150.0, Arc::clone(&db)).unwrap();
+        assert_ne!(
+            rgb_up, rgb_it,
+            "Japanese italic text should be rendered slanted via faux italic"
+        );
+
+        // グラフ全体（水平X軸・-90度回転Y軸の混在斜体）でも軸線・枠線が消えず描画されること
+        let mut spec_it = ProjectSpec::default();
+        spec_it.x_axis.title = r"波長 \it{サンプル\lambda} (nm)".to_string();
+        spec_it.y_axis.title = r"\it{放射強度} I (W/m^2)".to_string();
+        let mut spec_up = ProjectSpec::default();
+        spec_up.x_axis.title = r"波長 サンプル\lambda (nm)".to_string();
+        spec_up.y_axis.title = r"放射強度 I (W/m^2)".to_string();
+
+        let (w1, h1, rgb_g_it) =
+            rasterize_svg_rgb8(&render_svg(&spec_it, &[], &[]), 150.0, Arc::clone(&db)).unwrap();
+        let (w2, h2, rgb_g_up) =
+            rasterize_svg_rgb8(&render_svg(&spec_up, &[], &[]), 150.0, Arc::clone(&db)).unwrap();
+        assert_eq!((w1, h1), (w2, h2));
+        assert_ne!(rgb_g_it, rgb_g_up);
+        let dark_it = rgb_g_it.chunks_exact(3).filter(|p| p[0] < 200).count();
+        let dark_up = rgb_g_up.chunks_exact(3).filter(|p| p[0] < 200).count();
+        assert!(
+            dark_it > dark_up * 8 / 10,
+            "axis lines and plot elements must remain rendered with faux italic (dark_it={dark_it}, dark_up={dark_up})"
+        );
     }
 }

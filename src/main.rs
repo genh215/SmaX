@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod color;
 mod model;
 mod render;
 
@@ -17,6 +18,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use resvg::usvg::fontdb;
 
 use analysis::{apply_transform, compute_fit, FitModelKind, FitResult};
+use color::{edit_color, parse_hex_rgb};
 use model::{
     load_xy_data_with_header, ArrowAnnotation, AspectRatioBasis, AxisKind, AxisScale, AxisSpec,
     DataPoint, ErrorDirection, LineConnect, LineStyle, LogTickMode, MarkerStyle, PlotKind,
@@ -75,6 +77,7 @@ impl MultiFileWatcher {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InspectorTab {
+    File,
     Series,
     XAxis,
     YAxis,
@@ -82,7 +85,6 @@ enum InspectorTab {
     RAxis,
     Annot,
     Frame,
-    Export,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -699,11 +701,12 @@ impl eframe::App for SmaXApp {
         }
 
         egui::SidePanel::left("controls")
-            .default_width(370.0)
-            .min_width(350.0)
+            .default_width(390.0)
+            .min_width(370.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.selectable_value(&mut self.active_tab, InspectorTab::File, "ファイル");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Series, "系列");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::XAxis, "X軸");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::YAxis, "Y軸");
@@ -711,12 +714,6 @@ impl eframe::App for SmaXApp {
                     ui.selectable_value(&mut self.active_tab, InspectorTab::RAxis, "R軸");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Annot, "注釈");
                     ui.selectable_value(&mut self.active_tab, InspectorTab::Frame, "枠");
-                    ui.selectable_value(&mut self.active_tab, InspectorTab::Export, "出力");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("リセット").on_hover_text("現在のグラフを初期化して新規開始").clicked() {
-                            self.request_reset(ctx);
-                        }
-                    });
                 });
                 ui.separator();
 
@@ -827,6 +824,10 @@ impl eframe::App for SmaXApp {
                                 reload_needed = true;
                             }
 
+                            if !self.spec.series.is_empty() {
+                                visual_changed |= edit_legend_font_size(ui, &mut self.spec.legend_font_size_mm);
+                            }
+
                             let mut assigned_top_u = false;
                             let mut assigned_right_r = false;
                             if let Some(idx) = self.selected_series {
@@ -874,11 +875,7 @@ impl eframe::App for SmaXApp {
 
                                         ui.horizontal(|ui| {
                                             ui.label("色:");
-                                            let mut rgb = parse_hex_rgb(&s.color_hex);
-                                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                                s.color_hex = format_hex_rgb(rgb);
-                                                visual_changed = true;
-                                            }
+                                            visual_changed |= edit_color(ui, &mut s.color_hex, &mut self.status_message);
                                         });
 
                                         match s.plot_kind {
@@ -991,11 +988,7 @@ impl eframe::App for SmaXApp {
                                                 });
                                             ui.horizontal(|ui| {
                                                 ui.label("色:");
-                                                let mut rgb = parse_hex_rgb(&s.fit.color_hex);
-                                                if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                                    s.fit.color_hex = format_hex_rgb(rgb);
-                                                    visual_changed = true;
-                                                }
+                                                visual_changed |= edit_color(ui, &mut s.fit.color_hex, &mut self.status_message);
                                                 ui.label("太さ(mm):");
                                                 visual_changed |= ui.add(egui::DragValue::new(&mut s.fit.line_width_mm).speed(0.05).range(0.1..=3.0)).changed();
                                             });
@@ -1141,13 +1134,9 @@ impl eframe::App for SmaXApp {
                                         ui.label("内容 (^{}, _{}, \\alpha 等可):");
                                         visual_changed |= ui.text_edit_singleline(&mut t.text).changed();
                                         ui.horizontal(|ui| {
-                                            ui.label("サイズ(mm):");
+                                            ui.label("文字サイズ(mm):");
                                             visual_changed |= ui.add(egui::DragValue::new(&mut t.font_size_mm).speed(0.1).range(1.5..=15.0)).changed();
-                                            let mut rgb = parse_hex_rgb(&t.color_hex);
-                                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                                t.color_hex = format_hex_rgb(rgb);
-                                                visual_changed = true;
-                                            }
+                                            visual_changed |= edit_color(ui, &mut t.color_hex, &mut self.status_message);
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label("X(mm):");
@@ -1190,11 +1179,7 @@ impl eframe::App for SmaXApp {
                                             visual_changed |= ui.add(egui::DragValue::new(&mut a.width_mm).speed(0.05).range(0.1..=3.0)).changed();
                                             ui.label("矢尻:");
                                             visual_changed |= ui.add(egui::DragValue::new(&mut a.head_len_mm).speed(0.1).range(0.5..=8.0)).changed();
-                                            let mut rgb = parse_hex_rgb(&a.color_hex);
-                                            if ui.color_edit_button_srgb(&mut rgb).changed() {
-                                                a.color_hex = format_hex_rgb(rgb);
-                                                visual_changed = true;
-                                            }
+                                            visual_changed |= edit_color(ui, &mut a.color_hex, &mut self.status_message);
                                         });
                                     });
                                 }
@@ -1259,6 +1244,7 @@ impl eframe::App for SmaXApp {
                                 visual_changed |= ui.checkbox(&mut self.spec.show_legend, "凡例を表示").changed();
                                 visual_changed |= ui.checkbox(&mut self.spec.show_legend_frame, "凡例枠を表示").changed();
                             });
+                            visual_changed |= edit_legend_font_size(ui, &mut self.spec.legend_font_size_mm);
                             if ui.button("凡例位置リセット").clicked() {
                                 self.spec.legend_pos_mm = None;
                                 visual_changed = true;
@@ -1281,7 +1267,7 @@ impl eframe::App for SmaXApp {
                                 visual_changed = true;
                             }
                         }
-                        InspectorTab::Export => {
+                        InspectorTab::File => {
                             ui.heading("プロジェクト (TOML)");
                             ui.horizontal(|ui| {
                                 if ui.button("開く").clicked() {
@@ -1294,9 +1280,6 @@ impl eframe::App for SmaXApp {
                                 }
                                 if ui.button("別名保存").clicked() {
                                     self.save_project_toml(true, ctx);
-                                }
-                                if ui.button("新規リセット").clicked() {
-                                    self.request_reset(ctx);
                                 }
                             });
                             ui.separator();
@@ -1321,6 +1304,21 @@ impl eframe::App for SmaXApp {
                                 if ui.button("PNGとして保存 (.png)").clicked() { self.export_raster(false); }
                                 if ui.button("TIFFとして保存 (LZW, .tif)").clicked() { self.export_raster(true); }
                             });
+
+                            ui.add_space(12.0);
+                            ui.separator();
+                            ui.add_space(6.0);
+                            let red = if ui.visuals().dark_mode {
+                                egui::Color32::from_rgb(255, 105, 105)
+                            } else {
+                                egui::Color32::from_rgb(185, 20, 20)
+                            };
+                            if ui.button(egui::RichText::new("リセット").color(red))
+                                .on_hover_text("現在のグラフを初期化して新規開始")
+                                .clicked()
+                            {
+                                self.request_reset(ctx);
+                            }
                         }
                     }
 
@@ -1514,12 +1512,19 @@ impl eframe::App for SmaXApp {
                             }
                             DragTarget::ArrowStart(i) | DragTarget::ArrowEnd(i) | DragTarget::ArrowBody(i) => {
                                 if let Some(a) = self.spec.arrow_annotations.get(i) {
-                                    let p1 = mm_to_screen(a.x1_mm, a.y1_mm, resp.rect, &self.spec);
-                                    let p2 = mm_to_screen(a.x2_mm, a.y2_mm, resp.rect, &self.spec);
+                                    let to_screen = |(x, y)| mm_to_screen(x, y, resp.rect, &self.spec);
+                                    let p1 = to_screen((a.x1_mm, a.y1_mm));
+                                    let p2 = to_screen((a.x2_mm, a.y2_mm));
                                     let px_per_mm = resp.rect.height() / self.spec.height_mm.max(1.0) as f32;
                                     let [r, g, b] = parse_hex_rgb(&a.color_hex);
                                     let col = egui::Color32::from_rgb(r, g, b);
-                                    painter.line_segment([p1, p2], egui::Stroke::new((a.width_mm as f32 * px_per_mm).max(1.2), col));
+                                    let arrow = render::arrow_geometry_mm(a);
+                                    if let Some(shaft) = arrow.shaft {
+                                        painter.line_segment(shaft.map(to_screen), egui::Stroke::new(a.width_mm as f32 * px_per_mm, col));
+                                    }
+                                    for head in arrow.heads.into_iter().flatten() {
+                                        painter.add(egui::Shape::convex_polygon(head.map(to_screen).to_vec(), col, egui::Stroke::NONE));
+                                    }
                                     painter.circle_filled(p1, 3.5, egui::Color32::from_rgba_unmultiplied(31, 90, 166, 160));
                                     painter.circle_filled(p2, 3.5, egui::Color32::from_rgba_unmultiplied(31, 90, 166, 160));
                                 }
@@ -1768,11 +1773,11 @@ fn draw_rich_text_overlay(
 fn pick_drag_target(x_mm: f64, y_mm: f64, spec: &ProjectSpec) -> DragTarget {
     // 1. 矢印の端点（始点・終点）
     for (i, a) in spec.arrow_annotations.iter().enumerate().rev() {
-        if ((x_mm - a.x2_mm).powi(2) + (y_mm - a.y2_mm).powi(2)).sqrt() <= 3.5 {
-            return DragTarget::ArrowEnd(i);
-        }
-        if ((x_mm - a.x1_mm).powi(2) + (y_mm - a.y1_mm).powi(2)).sqrt() <= 3.5 {
-            return DragTarget::ArrowStart(i);
+        // 短い矢印では両端の判定範囲が重なるため、近い端点を優先する。
+        let start = (x_mm - a.x1_mm).hypot(y_mm - a.y1_mm);
+        let end = (x_mm - a.x2_mm).hypot(y_mm - a.y2_mm);
+        if start.min(end) <= 3.5 {
+            return if start < end { DragTarget::ArrowStart(i) } else { DragTarget::ArrowEnd(i) };
         }
     }
 
@@ -1827,6 +1832,21 @@ fn dist_point_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
 }
 
+fn edit_legend_font_size(ui: &mut egui::Ui, size_mm: &mut f64) -> bool {
+    ui.horizontal(|ui| {
+        ui.label("凡例の文字サイズ");
+        ui.add(
+            egui::DragValue::new(size_mm)
+                .speed(0.1)
+                .range(1.5..=12.0)
+                .clamp_existing_to_range(false)
+                .suffix(" mm"),
+        )
+        .changed()
+    })
+    .inner
+}
+
 fn edit_axis_ui(
     ui: &mut egui::Ui,
     id_prefix: &str,
@@ -1877,7 +1897,7 @@ fn edit_axis_ui(
     ui.label("軸タイトル:");
     changed |= ui.text_edit_singleline(&mut axis.title).changed();
     ui.horizontal(|ui| {
-        ui.label("サイズ(mm):");
+        ui.label("文字サイズ(mm):");
         changed |= ui.add(egui::DragValue::new(&mut axis.title_font_size_mm).speed(0.1).range(1.5..=12.0)).changed();
         if ui.small_button("位置リセット").clicked() {
             axis.title_offset_x_mm = 0.0;
@@ -1953,7 +1973,7 @@ fn edit_axis_ui(
     changed |= ui.checkbox(&mut axis.show_labels, "目盛り数値を表示").changed();
     if axis.show_labels {
         ui.horizontal(|ui| {
-            ui.label("サイズ(mm):");
+            ui.label("文字サイズ(mm):");
             changed |= ui.add(egui::DragValue::new(&mut axis.label_font_size_mm).speed(0.1).range(1.5..=10.0)).changed();
             let current_fixed = match axis.label_format {
                 TickLabelFormat::Fixed(d) => d,
@@ -2068,25 +2088,6 @@ fn unmap_axis(norm: f64, axis: &AxisSpec) -> f64 {
     }
 }
 
-fn parse_hex_rgb(hex: &str) -> [u8; 3] {
-    let h = hex.trim_start_matches('#');
-    // 非ASCIIを含むとバイトスライスが文字境界で切れてパニックするため、ASCIIのみを受け付ける
-    if h.len() == 6 && h.is_ascii() {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&h[0..2], 16),
-            u8::from_str_radix(&h[2..4], 16),
-            u8::from_str_radix(&h[4..6], 16),
-        ) {
-            return [r, g, b];
-        }
-    }
-    [31, 90, 166]
-}
-
-fn format_hex_rgb([r, g, b]: [u8; 3]) -> String {
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
 /// UI側も BIZ UDPGothic を優先し、無ければメイリオ等へフォールバック
 fn setup_windows_japanese_font(ctx: &egui::Context) {
     let candidates = [
@@ -2108,12 +2109,34 @@ fn setup_windows_japanese_font(ctx: &egui::Context) {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    const ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
+    let mut decoder = png::Decoder::new(ICON_PNG);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    Some(egui::IconData {
+        rgba: buf,
+        width: info.width,
+        height: info.height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let title = format!("SmaX v{}", env!("CARGO_PKG_VERSION"));
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(&title)
+        .with_inner_size([1160.0, 740.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(&title)
-            .with_inner_size([1160.0, 740.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -2127,6 +2150,20 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_arrow_selects_the_nearest_endpoint() {
+        let mut spec = ProjectSpec::default();
+        spec.arrow_annotations.push(ArrowAnnotation {
+            x1_mm: 10.0,
+            y1_mm: 10.0,
+            x2_mm: 12.0,
+            y2_mm: 10.0,
+            ..Default::default()
+        });
+        assert_eq!(pick_drag_target(10.2, 10.0, &spec), DragTarget::ArrowStart(0));
+        assert_eq!(pick_drag_target(11.8, 10.0, &spec), DragTarget::ArrowEnd(0));
+    }
 
     #[test]
     fn invalid_formula_survives_reload_without_plotting_raw_data() {
@@ -2202,5 +2239,14 @@ mod tests {
         assert!(app.series_errors.is_empty());
         assert!(!app.initial_auto_scaled);
         assert!(app.dirty);
+    }
+
+    #[test]
+    fn app_icon_decodes_as_256x256_rgba() {
+        let icon = load_app_icon().expect("embedded app icon should decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+        assert!(icon.rgba.chunks_exact(4).any(|px| px[3] == 255));
     }
 }
